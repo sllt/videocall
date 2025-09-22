@@ -13,6 +13,7 @@ set(SRCS
     "lcd_diagnostic.c"
     "lcd_reinit.c"
     "screen_brightness.c"
+    "iot_client.c"
     "touch_keys.c"
     "message_led.c"
     "lvgl_home.c"

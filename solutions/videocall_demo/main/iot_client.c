@@ -1,0 +1,521 @@
+/*
+ * IoT bootstrap + MQTT integration for uu-shequ things platform.
+ */
+
+#include "iot_client.h"
+
+#include <string.h>
+#include <stdlib.h>
+
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_wifi.h"
+#include "esp_efuse.h"
+#include "esp_http_client.h"
+#include "esp_crt_bundle.h"
+#include "mqtt_client.h"
+#include "nvs.h"
+#include "cJSON.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "common.h"
+
+#define TAG "IOT_CLIENT"
+
+#define BOOTSTRAP_URL "https://things.uu-shequ.com/api/doorbell/bootstrap"
+#define BASIC_AUTH_HEADER "Basic SlVaUXFsbWJIa0NrY0xkS2FqV1pKdkZvanFOZUZGdGU6SENLcGxOSENBbGZqU0xOdkhrRHRhSUFRTWFjWU1jQ3NuT1pod2luaFRxb1RhZGtzSmR4bE1Bb0l2d1JUV0N3VA=="
+
+#define CREDENTIALS_NAMESPACE "iot-cred"
+#define KEY_DEVICE_ID   "deviceId"
+#define KEY_DEVICE_SEC  "deviceSecret"
+#define KEY_PRODUCT_KEY "productKey"
+
+typedef struct {
+    char device_id[64];
+    char device_secret[64];
+    char product_key[32];
+} iot_credentials_t;
+
+typedef struct {
+    char   *buf;
+    size_t  len;
+    size_t  cap;
+} http_resp_buf_t;
+
+static const char *s_service_ids[] = {
+    "setSoundEnabled",
+    "setRingVolume",
+    "setIceMode",
+    "setNetworkMode",
+    "joinRoom",
+    "connectWifi",
+    "restart",
+};
+
+static esp_mqtt_client_handle_t s_mqtt = NULL;
+static TaskHandle_t             s_worker_task = NULL;
+static bool                     s_stop_worker = false;
+static SemaphoreHandle_t        s_mutex;
+
+static iot_credentials_t s_credentials = { 0 };
+static bool              s_has_credentials = false;
+
+static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
+static esp_err_t http_event_handler(esp_http_client_event_t *evt);
+static void handle_service_call(const char *service_id, const char *payload, int payload_len);
+static void send_service_response(const char *service_id, const char *request_id, cJSON *data, bool success, const char *message);
+
+static esp_err_t http_event_handler(esp_http_client_event_t *evt)
+{
+    if (!evt->user_data) {
+        return ESP_OK;
+    }
+    http_resp_buf_t *ctx = (http_resp_buf_t *)evt->user_data;
+    switch (evt->event_id) {
+        case HTTP_EVENT_ON_DATA:
+            if (evt->data_len > 0) {
+                size_t needed = ctx->len + evt->data_len + 1;
+                if (needed > ctx->cap) {
+                    size_t new_cap = ctx->cap ? ctx->cap : 512;
+                    while (new_cap < needed) {
+                        new_cap *= 2;
+                    }
+                    char *tmp = realloc(ctx->buf, new_cap);
+                    if (!tmp) {
+                        ESP_LOGE(TAG, "No memory expanding HTTP buffer");
+                        return ESP_FAIL;
+                    }
+                    ctx->buf = tmp;
+                    ctx->cap = new_cap;
+                }
+                memcpy(ctx->buf + ctx->len, evt->data, evt->data_len);
+                ctx->len += evt->data_len;
+            }
+            break;
+        default:
+            break;
+    }
+    return ESP_OK;
+}
+
+static const char *get_mac_string_internal(void)
+{
+    static bool init = false;
+    static char mac_str[13];
+    if (!init) {
+        uint8_t mac[6] = { 0 };
+        esp_err_t err = esp_efuse_mac_get_default(mac);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to read base MAC from efuse: %s", esp_err_to_name(err));
+            memset(mac, 0, sizeof(mac));
+        }
+        snprintf(mac_str, sizeof(mac_str), "%02X%02X%02X%02X%02X%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        ESP_LOGI(TAG, "Unique MAC: %s", mac_str);
+        init = true;
+    }
+    return mac_str;
+}
+
+const char *iot_get_unique_mac(void)
+{
+    return get_mac_string_internal();
+}
+
+static void credentials_save_to_nvs(const iot_credentials_t *creds)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(CREDENTIALS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "NVS open fail: %s", esp_err_to_name(err));
+        return;
+    }
+    err = nvs_set_str(handle, KEY_DEVICE_ID, creds->device_id);
+    if (err == ESP_OK) err = nvs_set_str(handle, KEY_DEVICE_SEC, creds->device_secret);
+    if (err == ESP_OK) err = nvs_set_str(handle, KEY_PRODUCT_KEY, creds->product_key);
+    if (err == ESP_OK) err = nvs_commit(handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to commit credentials: %s", esp_err_to_name(err));
+    }
+    nvs_close(handle);
+}
+
+static bool credentials_load_from_nvs(iot_credentials_t *out)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(CREDENTIALS_NAMESPACE, NVS_READONLY, &handle);
+    if (err != ESP_OK) {
+        return false;
+    }
+    size_t len = sizeof(out->device_id);
+    err = nvs_get_str(handle, KEY_DEVICE_ID, out->device_id, &len);
+    if (err != ESP_OK) {
+        nvs_close(handle);
+        return false;
+    }
+    len = sizeof(out->device_secret);
+    err = nvs_get_str(handle, KEY_DEVICE_SEC, out->device_secret, &len);
+    if (err != ESP_OK) {
+        nvs_close(handle);
+        return false;
+    }
+    len = sizeof(out->product_key);
+    err = nvs_get_str(handle, KEY_PRODUCT_KEY, out->product_key, &len);
+    nvs_close(handle);
+    return err == ESP_OK;
+}
+
+static esp_err_t bootstrap_request(iot_credentials_t *out)
+{
+    http_resp_buf_t resp_buf = { 0 };
+    esp_http_client_config_t cfg = {
+        .url = BOOTSTRAP_URL,
+        .method = HTTP_METHOD_POST,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 8000,
+        .event_handler = http_event_handler,
+        .user_data = &resp_buf,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        ESP_LOGE(TAG, "Failed to init HTTP client");
+        return ESP_FAIL;
+    }
+
+    char body[64];
+    snprintf(body, sizeof(body), "{\"macAddress\":\"%s\"}", iot_get_unique_mac());
+
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_header(client, "Authorization", BASIC_AUTH_HEADER);
+    esp_http_client_set_post_field(client, body, strlen(body));
+
+    esp_err_t err = esp_http_client_perform(client);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Bootstrap request failed: %s", esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        return err;
+    }
+
+    int status = esp_http_client_get_status_code(client);
+    if (status != 200) {
+        ESP_LOGE(TAG, "Bootstrap HTTP status %d", status);
+        esp_http_client_cleanup(client);
+        return ESP_FAIL;
+    }
+
+    esp_http_client_cleanup(client);
+    if (resp_buf.cap == 0 || resp_buf.len == 0) {
+        ESP_LOGE(TAG, "Bootstrap empty response");
+        free(resp_buf.buf);
+        return ESP_FAIL;
+    }
+    resp_buf.buf[resp_buf.len] = '\0';
+
+    cJSON *root = cJSON_Parse(resp_buf.buf);
+    if (!root) {
+        ESP_LOGE(TAG, "Bootstrap JSON parse fail");
+        free(resp_buf.buf);
+        return ESP_FAIL;
+    }
+    cJSON *code = cJSON_GetObjectItem(root, "code");
+    cJSON *msg  = cJSON_GetObjectItem(root, "message");
+    if (!cJSON_IsNumber(code) || code->valueint != 0) {
+        const char *text = msg && cJSON_IsString(msg) ? msg->valuestring : "unknown";
+        ESP_LOGE(TAG, "Bootstrap failed: %s", text);
+        cJSON_Delete(root);
+        free(resp_buf.buf);
+        return ESP_FAIL;
+    }
+    cJSON *data = cJSON_GetObjectItem(root, "data");
+    if (!cJSON_IsObject(data)) {
+        ESP_LOGE(TAG, "Bootstrap response missing data: %s", resp_buf.buf);
+        cJSON_Delete(root);
+        free(resp_buf.buf);
+        return ESP_FAIL;
+    }
+    const char *device_id = cJSON_GetStringValue(cJSON_GetObjectItem(data, "deviceId"));
+    const char *device_secret = cJSON_GetStringValue(cJSON_GetObjectItem(data, "deviceSecret"));
+    const char *product_key = cJSON_GetStringValue(cJSON_GetObjectItem(data, "productKey"));
+    if (!device_id || !device_secret || !product_key) {
+        ESP_LOGE(TAG, "Bootstrap response incomplete: %s", resp_buf.buf);
+        cJSON_Delete(root);
+        free(resp_buf.buf);
+        return ESP_FAIL;
+    }
+    strlcpy(out->device_id, device_id, sizeof(out->device_id));
+    strlcpy(out->device_secret, device_secret, sizeof(out->device_secret));
+    strlcpy(out->product_key, product_key, sizeof(out->product_key));
+
+    cJSON_Delete(root);
+    free(resp_buf.buf);
+    ESP_LOGI(TAG, "Bootstrap success: deviceId=%s", out->device_id);
+    return ESP_OK;
+}
+
+static esp_err_t ensure_credentials(void)
+{
+    if (s_has_credentials) {
+        return ESP_OK;
+    }
+    if (credentials_load_from_nvs(&s_credentials)) {
+        s_has_credentials = true;
+        ESP_LOGI(TAG, "Loaded IoT credentials from NVS");
+        return ESP_OK;
+    }
+    esp_err_t err = bootstrap_request(&s_credentials);
+    if (err == ESP_OK) {
+        credentials_save_to_nvs(&s_credentials);
+        s_has_credentials = true;
+    }
+    return err;
+}
+
+static esp_err_t mqtt_start(void)
+{
+    if (s_mqtt) {
+        return ESP_OK;
+    }
+    esp_mqtt_client_config_t cfg = {
+        .broker.address.uri = "mqtt://things.uu-shequ.com:1883",
+        .credentials.username = s_credentials.device_id,
+        .credentials.client_id = s_credentials.device_id,
+        .credentials.authentication.password = s_credentials.device_secret,
+        .session.keepalive = 30,
+    };
+    s_mqtt = esp_mqtt_client_init(&cfg);
+    if (!s_mqtt) {
+        ESP_LOGE(TAG, "Failed to init MQTT client");
+        return ESP_FAIL;
+    }
+    esp_mqtt_client_register_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+    return esp_mqtt_client_start(s_mqtt);
+}
+
+static void subscribe_service_topics(void)
+{
+    if (!s_mqtt) {
+        return;
+    }
+    for (size_t i = 0; i < sizeof(s_service_ids) / sizeof(s_service_ids[0]); ++i) {
+        char topic[128];
+        snprintf(topic, sizeof(topic), "/sys/%s/%s/thing/service/%s/call",
+                 s_credentials.product_key, s_credentials.device_id, s_service_ids[i]);
+        int msg_id = esp_mqtt_client_subscribe(s_mqtt, topic, 1);
+        ESP_LOGI(TAG, "Subscribe %s (msg_id=%d)", topic, msg_id);
+    }
+}
+
+static esp_err_t handle_mqtt_event(esp_mqtt_event_handle_t event)
+{
+    switch (event->event_id) {
+        case MQTT_EVENT_CONNECTED:
+            ESP_LOGI(TAG, "MQTT connected");
+            subscribe_service_topics();
+            break;
+        case MQTT_EVENT_DISCONNECTED:
+            ESP_LOGW(TAG, "MQTT disconnected");
+            break;
+        case MQTT_EVENT_DATA:
+            if (event->topic && event->topic_len > 0) {
+                char topic_buf[event->topic_len + 1];
+                memcpy(topic_buf, event->topic, event->topic_len);
+                topic_buf[event->topic_len] = '\0';
+                const char *pattern = "/thing/service/";
+                char *svc = strstr(topic_buf, pattern);
+                if (svc) {
+                    svc += strlen(pattern);
+                    char *end = strchr(svc, '/');
+                    if (end && strncmp(end, "/call", 5) == 0) {
+                        size_t id_len = end - svc;
+                        if (id_len < 64) {
+                            char service_id[64];
+                            memcpy(service_id, svc, id_len);
+                            service_id[id_len] = '\0';
+                            handle_service_call(service_id, event->data, event->data_len);
+                            break;
+                        }
+                    }
+                }
+            }
+            ESP_LOGI(TAG, "MQTT data on %.*s: %.*s",
+                     event->topic_len, event->topic,
+                     event->data_len, event->data);
+            break;
+        default:
+            break;
+    }
+    return ESP_OK;
+}
+
+static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    (void)handler_args;
+    (void)base;
+    esp_mqtt_event_handle_t event = event_data;
+    handle_mqtt_event(event);
+}
+
+static void worker_task(void *arg)
+{
+    (void)arg;
+    int attempts = 0;
+    const int max_attempts = 3;
+    while (!s_stop_worker && attempts < max_attempts) {
+        if (ensure_credentials() == ESP_OK) {
+            esp_err_t err = mqtt_start();
+            if (err == ESP_OK) {
+                ESP_LOGI(TAG, "MQTT client started");
+                break;
+            } else {
+                ESP_LOGE(TAG, "MQTT start failed: %s", esp_err_to_name(err));
+            }
+        }
+        attempts++;
+        if (attempts >= max_attempts) {
+            ESP_LOGE(TAG, "Bootstrap retries exhausted (%d)", attempts);
+            break;
+        }
+        ESP_LOGI(TAG, "Retry IoT bootstrap in 5s");
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+    s_worker_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void send_service_response(const char *service_id, const char *request_id, cJSON *data, bool success, const char *message)
+{
+    if (!s_mqtt) {
+        if (data) {
+            cJSON_Delete(data);
+        }
+        return;
+    }
+    char topic[128];
+    snprintf(topic, sizeof(topic), "/sys/%s/%s/thing/service/%s/call_reply",
+             s_credentials.product_key, s_credentials.device_id, service_id);
+    cJSON *root = cJSON_CreateObject();
+    if (request_id && request_id[0]) {
+        cJSON_AddStringToObject(root, "id", request_id);
+    }
+    cJSON_AddNumberToObject(root, "code", success ? 200 : 500);
+    cJSON_AddStringToObject(root, "message", message ? message : (success ? "success" : "failed"));
+    if (data) {
+        cJSON_AddItemToObject(root, "data", data);
+        data = NULL;
+    }
+    char *payload = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!payload) {
+        return;
+    }
+    esp_mqtt_client_publish(s_mqtt, topic, payload, 0, 1, 0);
+    ESP_LOGI(TAG, "Service response %s -> %s", service_id, payload);
+    free(payload);
+}
+
+static void handle_service_call(const char *service_id, const char *payload, int payload_len)
+{
+    if (!payload || payload_len <= 0) {
+        return;
+    }
+    char *json = malloc(payload_len + 1);
+    if (!json) {
+        ESP_LOGE(TAG, "No memory for service payload");
+        return;
+    }
+    memcpy(json, payload, payload_len);
+    json[payload_len] = '\0';
+    ESP_LOGI(TAG, "Service %s payload: %s", service_id, json);
+    cJSON *root = cJSON_Parse(json);
+    if (!root) {
+        ESP_LOGE(TAG, "Failed to parse service payload");
+        free(json);
+        return;
+    }
+    const char *req_id = cJSON_GetStringValue(cJSON_GetObjectItem(root, "id"));
+    cJSON *params = cJSON_GetObjectItem(root, "params");
+    if (strcmp(service_id, "setSoundEnabled") == 0) {
+        bool enable = true;
+        bool valid = false;
+        if (cJSON_IsObject(params)) {
+            cJSON *enabled = cJSON_GetObjectItem(params, "enabled");
+            if (enabled) {
+                if (cJSON_IsBool(enabled)) {
+                    enable = cJSON_IsTrue(enabled);
+                    valid = true;
+                } else if (cJSON_IsNumber(enabled)) {
+                    enable = enabled->valueint != 0;
+                    valid = true;
+                }
+            }
+        }
+        bool success = false;
+        const char *msg = "OK";
+        if (!valid) {
+            msg = "invalid params";
+        } else {
+            esp_err_t err = sound_control_set_enabled(enable);
+            success = (err == ESP_OK);
+            if (!success) {
+                msg = esp_err_to_name(err);
+            }
+        }
+        bool current = sound_control_is_enabled();
+        cJSON *data = cJSON_CreateObject();
+        cJSON_AddBoolToObject(data, "result", success && valid);
+        cJSON_AddBoolToObject(data, "currentStatus", current);
+        send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
+    } else {
+        ESP_LOGW(TAG, "Unhandled service %s", service_id);
+    }
+    cJSON_Delete(root);
+    free(json);
+}
+
+esp_err_t iot_client_start(void)
+{
+    if (!s_mutex) {
+        s_mutex = xSemaphoreCreateMutex();
+    }
+    if (!s_mutex) {
+        return ESP_ERR_NO_MEM;
+    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (s_mqtt) {
+        xSemaphoreGive(s_mutex);
+        return ESP_OK;
+    }
+    if (s_worker_task == NULL && !s_stop_worker) {
+        s_stop_worker = false;
+        if (xTaskCreate(worker_task, "iot_worker", 6 * 1024, NULL, 5, &s_worker_task) != pdPASS) {
+            s_worker_task = NULL;
+            xSemaphoreGive(s_mutex);
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+void iot_client_stop(void)
+{
+    if (!s_mutex) {
+        return;
+    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_stop_worker = true;
+    if (s_worker_task) {
+        vTaskDelete(s_worker_task);
+        s_worker_task = NULL;
+    }
+    if (s_mqtt) {
+        esp_mqtt_client_unregister_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler);
+        esp_mqtt_client_stop(s_mqtt);
+        esp_mqtt_client_destroy(s_mqtt);
+        s_mqtt = NULL;
+    }
+    s_has_credentials = false;
+    memset(&s_credentials, 0, sizeof(s_credentials));
+    xSemaphoreGive(s_mutex);
+}

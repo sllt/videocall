@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include "esp_err.h"
 
 #include "settings.h"
 #include "media_sys.h"
@@ -91,6 +92,13 @@ int audio_set_volume(float volume);
  * @return New volume percentage (0-100), or -1 on failure
  */
 int audio_volume_cycle(void);
+
+/**
+ * @brief Initialize and query bell sound control state
+ */
+void sound_control_init(void);
+bool sound_control_is_enabled(void);
+esp_err_t sound_control_set_enabled(bool enable);
 
 /**
  * @brief  Stop WebRTC

@@ -45,9 +45,17 @@
 #include "message_led.h"
 #include "intercom_ui/ui/ui_clock_logic.h"
 #include "screen_brightness.h"
+#include "nvs.h"
+#include "iot_client.h"
 
 
 static const char *TAG = "Webrtc_Test";
+
+#define SOUND_SETTINGS_NAMESPACE "doorbell-set"
+#define SOUND_KEY_SOUND_ENABLED "soundEnabled"
+
+static bool s_sound_enabled = true;
+static bool s_sound_loaded = false;
 
 static struct {
     struct arg_str *room_id;
@@ -55,6 +63,58 @@ static struct {
 } room_args;
 
 static char room_url[128];
+
+void sound_control_init(void)
+{
+    if (s_sound_loaded) {
+        return;
+    }
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(SOUND_SETTINGS_NAMESPACE, NVS_READONLY, &handle);
+    if (err == ESP_OK) {
+        uint8_t value = 1;
+        err = nvs_get_u8(handle, SOUND_KEY_SOUND_ENABLED, &value);
+        if (err == ESP_OK) {
+            s_sound_enabled = (value != 0);
+        }
+        nvs_close(handle);
+    }
+    s_sound_loaded = true;
+    ESP_LOGI(TAG, "Sound control initial state: %s", s_sound_enabled ? "enabled" : "disabled");
+}
+
+bool sound_control_is_enabled(void)
+{
+    sound_control_init();
+    return s_sound_enabled;
+}
+
+esp_err_t sound_control_set_enabled(bool enable)
+{
+    sound_control_init();
+    if (s_sound_enabled == enable) {
+        ESP_LOGI(TAG, "Sound control already %s", enable ? "enabled" : "disabled");
+        return ESP_OK;
+    }
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(SOUND_SETTINGS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to open sound settings NVS: %s", esp_err_to_name(err));
+        return err;
+    }
+    err = nvs_set_u8(handle, SOUND_KEY_SOUND_ENABLED, enable ? 1 : 0);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    if (err == ESP_OK) {
+        s_sound_enabled = enable;
+        ESP_LOGI(TAG, "Sound control %s", enable ? "enabled" : "disabled");
+    } else {
+        ESP_LOGE(TAG, "Failed to persist sound setting: %s", esp_err_to_name(err));
+    }
+    return err;
+}
 
 static bool webrtc_utils_is_time_synced(void)
 {
@@ -502,6 +562,7 @@ static int network_event_handler(bool connected)
 {
     if (!connected) {
         stop_webrtc();
+        iot_client_stop();
         return 0;
     }
 
@@ -520,6 +581,7 @@ static int network_event_handler(bool connected)
         ui_clock_set_timezone("CST-8");
         tz_set = true;
     }
+    iot_client_start();
     return 0;
 }
 
@@ -555,6 +617,9 @@ static esp_err_t beeper_init(void)
 
 static void beeper_pulse(uint32_t duration_ms)
 {
+    if (!sound_control_is_enabled()) {
+        return;
+    }
     if (!s_beeper_timer) {
         return;
     }
@@ -638,6 +703,8 @@ void app_main(void)
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "LVGL 首页初始化失败: %s", esp_err_to_name(ret));
     }
+
+    sound_control_init();
 
     intercom_ui_callbacks_t ui_cbs = {
         .answer = webrtc_ui_answer,
