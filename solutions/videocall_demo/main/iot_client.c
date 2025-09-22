@@ -7,6 +7,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -14,6 +15,7 @@
 #include "esp_efuse.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
+#include "esp_https_ota.h"
 #include "esp_system.h"
 #include "mqtt_client.h"
 #include "nvs.h"
@@ -55,8 +57,11 @@ static const char *s_service_ids[] = {
     "restart",
 };
 
+static const char *OTA_UPGRADE_TOPIC_FMT = "/sys/%s/%s/ota/upgrade";
+
 static esp_mqtt_client_handle_t s_mqtt = NULL;
 static TaskHandle_t             s_worker_task = NULL;
+static TaskHandle_t             s_ota_task = NULL;
 static bool                     s_stop_worker = false;
 static SemaphoreHandle_t        s_mutex;
 
@@ -68,6 +73,19 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt);
 static void handle_service_call(const char *service_id, const char *payload, int payload_len);
 static void send_service_response(const char *service_id, const char *request_id, cJSON *data, bool success, const char *message);
 static void restart_task(void *arg);
+static void handle_ota_upgrade(const char *payload, int payload_len);
+static void send_ota_reply(const char *request_id, int code, const char *message);
+static void ota_download_task(void *arg);
+
+typedef struct {
+    char request_id[64];
+    char url[256];
+    char version[64];
+    char task_id[64];
+} ota_request_t;
+static void handle_ota_upgrade(const char *payload, int payload_len);
+static void send_ota_reply(const char *request_id, int code, const char *message);
+static void ota_download_task(void *arg);
 
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 {
@@ -307,6 +325,11 @@ static void subscribe_service_topics(void)
         int msg_id = esp_mqtt_client_subscribe(s_mqtt, topic, 1);
         ESP_LOGI(TAG, "Subscribe %s (msg_id=%d)", topic, msg_id);
     }
+    char ota_topic[128];
+    snprintf(ota_topic, sizeof(ota_topic), OTA_UPGRADE_TOPIC_FMT,
+             s_credentials.product_key, s_credentials.device_id);
+    int ota_id = esp_mqtt_client_subscribe(s_mqtt, ota_topic, 1);
+    ESP_LOGI(TAG, "Subscribe %s (msg_id=%d)", ota_topic, ota_id);
 }
 
 static esp_err_t handle_mqtt_event(esp_mqtt_event_handle_t event)
@@ -325,6 +348,7 @@ static esp_err_t handle_mqtt_event(esp_mqtt_event_handle_t event)
                 memcpy(topic_buf, event->topic, event->topic_len);
                 topic_buf[event->topic_len] = '\0';
                 const char *pattern = "/thing/service/";
+                const char *ota_pattern = "/ota/upgrade";
                 char *svc = strstr(topic_buf, pattern);
                 if (svc) {
                     svc += strlen(pattern);
@@ -339,6 +363,9 @@ static esp_err_t handle_mqtt_event(esp_mqtt_event_handle_t event)
                             break;
                         }
                     }
+                } else if (strstr(topic_buf, ota_pattern)) {
+                    handle_ota_upgrade(event->data, event->data_len);
+                    break;
                 }
             }
             ESP_LOGI(TAG, "MQTT data on %.*s: %.*s",
@@ -351,6 +378,136 @@ static esp_err_t handle_mqtt_event(esp_mqtt_event_handle_t event)
     return ESP_OK;
 }
 
+static void send_ota_reply(const char *request_id, int code, const char *message)
+{
+    if (!s_mqtt) {
+        return;
+    }
+    char topic[128];
+    snprintf(topic, sizeof(topic), "/sys/%s/%s/ota/upgrade_reply",
+             s_credentials.product_key, s_credentials.device_id);
+    cJSON *root = cJSON_CreateObject();
+    if (request_id && request_id[0]) {
+        cJSON_AddStringToObject(root, "id", request_id);
+    }
+    cJSON_AddNumberToObject(root, "code", code);
+    cJSON_AddStringToObject(root, "message", message ? message : "OK");
+    char *payload = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!payload) {
+        return;
+    }
+    esp_mqtt_client_publish(s_mqtt, topic, payload, 0, 1, 0);
+    ESP_LOGI(TAG, "OTA reply -> %s", payload);
+    free(payload);
+}
+
+static void ota_download_task(void *arg)
+{
+    ota_request_t *req = (ota_request_t *)arg;
+    esp_http_client_config_t http_cfg = {
+        .url = req->url,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 10000,
+        .keep_alive_enable = true,
+    };
+#ifdef CONFIG_OTA_ALLOW_HTTP
+    if (strncasecmp(req->url, "http://", 7) == 0) {
+        http_cfg.crt_bundle_attach = NULL;
+    }
+#endif
+    esp_https_ota_config_t ota_cfg = {
+        .http_config = &http_cfg,
+    };
+    ESP_LOGI(TAG, "Starting OTA download: %s", req->url);
+    esp_err_t ret = esp_https_ota(&ota_cfg);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "OTA success, restarting");
+        send_ota_reply(req->request_id, 200, "upgrade success");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        esp_restart();
+    } else {
+        ESP_LOGE(TAG, "OTA failed: %s", esp_err_to_name(ret));
+        send_ota_reply(req->request_id, 500, esp_err_to_name(ret));
+    }
+    free(req);
+    s_ota_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void handle_ota_upgrade(const char *payload, int payload_len)
+{
+    if (!payload || payload_len <= 0) {
+        return;
+    }
+    char *json = malloc(payload_len + 1);
+    if (!json) {
+        ESP_LOGE(TAG, "No memory for OTA payload");
+        return;
+    }
+    memcpy(json, payload, payload_len);
+    json[payload_len] = '\0';
+    cJSON *root = cJSON_Parse(json);
+    if (!root) {
+        ESP_LOGE(TAG, "Failed to parse OTA payload");
+        free(json);
+        return;
+    }
+    const char *method = cJSON_GetStringValue(cJSON_GetObjectItem(root, "method"));
+    if (!method || strcmp(method, "ota.upgrade") != 0) {
+        ESP_LOGW(TAG, "Unsupported OTA method: %s", method ? method : "null");
+        cJSON_Delete(root);
+        free(json);
+        return;
+    }
+    const char *req_id = cJSON_GetStringValue(cJSON_GetObjectItem(root, "id"));
+    cJSON *params = cJSON_GetObjectItem(root, "params");
+    const char *url = NULL;
+    const char *task_id = NULL;
+    const char *version = NULL;
+    if (cJSON_IsObject(params)) {
+        url = cJSON_GetStringValue(cJSON_GetObjectItem(params, "fileUrl"));
+        task_id = cJSON_GetStringValue(cJSON_GetObjectItem(params, "taskId"));
+        version = cJSON_GetStringValue(cJSON_GetObjectItem(params, "targetVersion"));
+    }
+    if (!url || !task_id) {
+        send_ota_reply(req_id ? req_id : "", 500, "invalid params");
+        cJSON_Delete(root);
+        free(json);
+        return;
+    }
+    if (s_ota_task) {
+        send_ota_reply(req_id ? req_id : "", 500, "OTA in progress");
+        cJSON_Delete(root);
+        free(json);
+        return;
+    }
+    ota_request_t *req = calloc(1, sizeof(ota_request_t));
+    if (!req) {
+        send_ota_reply(req_id ? req_id : "", 500, "no memory");
+        cJSON_Delete(root);
+        free(json);
+        return;
+    }
+    if (req_id) {
+        strlcpy(req->request_id, req_id, sizeof(req->request_id));
+    }
+    strlcpy(req->url, url, sizeof(req->url));
+    if (task_id) {
+        strlcpy(req->task_id, task_id, sizeof(req->task_id));
+    }
+    if (version) {
+        strlcpy(req->version, version, sizeof(req->version));
+    }
+    if (xTaskCreate(ota_download_task, "ota_task", 8 * 1024, req, 5, &s_ota_task) != pdPASS) {
+        free(req);
+        send_ota_reply(req_id ? req_id : "", 500, "no memory");
+    } else {
+        send_ota_reply(req_id ? req_id : "", 200, "upgrade started");
+    }
+    cJSON_Delete(root);
+    free(json);
+}
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     (void)handler_args;
