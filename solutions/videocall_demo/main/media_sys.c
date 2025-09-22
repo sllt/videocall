@@ -10,6 +10,7 @@
 #include "codec_init.h"
 #include "codec_board.h"
 #include <string.h>
+#include <stdint.h>
 #if CONFIG_IDF_TARGET_ESP32P4
 #include "esp_video_init.h"
 #endif
@@ -20,6 +21,7 @@
 #include "settings.h"
 #include "media_lib_os.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "esp_audio_enc_default.h"
 #include "esp_video_enc_default.h"
 #include "esp_video_dec_default.h"
@@ -58,6 +60,9 @@ static bool           music_stopping = false;
 static const uint8_t *music_to_play;
 static int            music_size;
 static int            music_duration;
+
+static void audio_settings_load(void);
+static void audio_settings_store(void);
 
 static esp_capture_video_src_if_t *create_video_source(void)
 {
@@ -192,6 +197,7 @@ static int build_player_system(void)
         ESP_LOGE(TAG, "Fail to create player");
         return -1;
     }
+    audio_settings_load();
     return 0;
 }
 
@@ -378,8 +384,77 @@ int stop_music(void)
 static float current_playback_volume = 70.0f;  // 默认播放音量70%
 static float current_record_gain = 50.0f;     // 默认录音增益50%
 
+#define AUDIO_SETTINGS_NAMESPACE "audio-set"
+#define AUDIO_VOL_KEY            "out_vol"
+
+static bool    s_volume_loaded = false;
+static uint8_t s_stored_volume = UINT8_MAX;
+
+static void audio_settings_store(void)
+{
+    uint8_t volume_u8 = (uint8_t)(current_playback_volume + 0.5f);
+    if (s_stored_volume == volume_u8) {
+        return; // already stored
+    }
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(AUDIO_SETTINGS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to open audio settings namespace: %s", esp_err_to_name(err));
+        return;
+    }
+    err = nvs_set_u8(handle, AUDIO_VOL_KEY, volume_u8);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to store audio volume: %s", esp_err_to_name(err));
+    } else {
+        s_stored_volume = volume_u8;
+        ESP_LOGI(TAG, "Persist playback volume %u%%", (unsigned)volume_u8);
+    }
+    nvs_close(handle);
+}
+
+static void audio_settings_load(void)
+{
+    if (s_volume_loaded) {
+        return;
+    }
+    s_stored_volume = (uint8_t)(current_playback_volume + 0.5f);
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(AUDIO_SETTINGS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGI(TAG, "No stored audio settings yet: %s", esp_err_to_name(err));
+        s_volume_loaded = true;
+        return;
+    }
+    uint8_t volume_u8 = 0;
+    err = nvs_get_u8(handle, AUDIO_VOL_KEY, &volume_u8);
+    if (err == ESP_OK) {
+        if (volume_u8 <= 100) {
+            current_playback_volume = (float)volume_u8;
+            s_stored_volume = volume_u8;
+            ESP_LOGI(TAG, "Restore playback volume to %u%%", (unsigned)volume_u8);
+        } else {
+            ESP_LOGW(TAG, "Invalid stored volume %u", (unsigned)volume_u8);
+        }
+    }
+    nvs_close(handle);
+    s_volume_loaded = true;
+    esp_codec_dev_handle_t playback_handle = get_playback_handle();
+    if (playback_handle) {
+        esp_err_t set_ret = esp_codec_dev_set_out_vol(playback_handle, current_playback_volume);
+        if (set_ret != ESP_OK) {
+            ESP_LOGW(TAG, "Fail to apply restored volume: %s", esp_err_to_name(set_ret));
+        }
+    } else {
+        ESP_LOGW(TAG, "Playback handle not ready when restoring volume");
+    }
+}
+
 int audio_volume_up(void)
 {
+    audio_settings_load();
     esp_codec_dev_handle_t playback_handle = get_playback_handle();
     if (playback_handle == NULL) {
         ESP_LOGE(TAG, "Failed to get playback handle");
@@ -394,6 +469,7 @@ int audio_volume_up(void)
     esp_err_t ret = esp_codec_dev_set_out_vol(playback_handle, current_playback_volume);
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "Volume increased to %.1f%%", current_playback_volume);
+        audio_settings_store();
     } else {
         ESP_LOGE(TAG, "Failed to set volume: %s", esp_err_to_name(ret));
         return -1;
@@ -403,6 +479,7 @@ int audio_volume_up(void)
 
 int audio_volume_down(void)
 {
+    audio_settings_load();
     esp_codec_dev_handle_t playback_handle = get_playback_handle();
     if (playback_handle == NULL) {
         ESP_LOGE(TAG, "Failed to get playback handle");
@@ -417,6 +494,7 @@ int audio_volume_down(void)
     esp_err_t ret = esp_codec_dev_set_out_vol(playback_handle, current_playback_volume);
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "Volume decreased to %.1f%%", current_playback_volume);
+        audio_settings_store();
     } else {
         ESP_LOGE(TAG, "Failed to set volume: %s", esp_err_to_name(ret));
         return -1;
@@ -426,6 +504,7 @@ int audio_volume_down(void)
 
 int audio_get_volume(void)
 {
+    audio_settings_load();
     ESP_LOGI(TAG, "Current playback volume: %.1f%%", current_playback_volume);
     ESP_LOGI(TAG, "Current record gain: %.1f%%", current_record_gain);
     return 0;
@@ -433,6 +512,7 @@ int audio_get_volume(void)
 
 int audio_set_volume(float volume)
 {
+    audio_settings_load();
     esp_codec_dev_handle_t playback_handle = get_playback_handle();
     if (playback_handle == NULL) {
         ESP_LOGE(TAG, "Failed to get playback handle");
@@ -450,6 +530,7 @@ int audio_set_volume(float volume)
     if (ret == ESP_OK) {
         current_playback_volume = volume;
         ESP_LOGI(TAG, "Volume set to %.1f%%", current_playback_volume);
+        audio_settings_store();
     } else {
         ESP_LOGE(TAG, "Failed to set volume: %s", esp_err_to_name(ret));
         return -1;
@@ -459,6 +540,7 @@ int audio_set_volume(float volume)
 
 int audio_volume_cycle(void)
 {
+    audio_settings_load();
     esp_codec_dev_handle_t playback_handle = get_playback_handle();
     if (playback_handle == NULL) {
         ESP_LOGE(TAG, "Failed to get playback handle");
@@ -476,5 +558,6 @@ int audio_volume_cycle(void)
         return -1;
     }
     ESP_LOGI(TAG, "Volume cycled to %.1f%%", current_playback_volume);
+    audio_settings_store();
     return (int)current_playback_volume;
 }

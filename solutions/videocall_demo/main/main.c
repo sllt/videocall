@@ -15,6 +15,7 @@
 #include <sys/param.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include "argtable3/argtable3.h"
 #include "driver/gpio.h"
@@ -119,6 +120,34 @@ static int wifi_cli(int argc, char **argv)
     char *ssid = argv[1];
     char *password = argc > 2 ? argv[2] : NULL;
     return network_connect_wifi(ssid, password);
+}
+
+static int wifi_auto_cli(int argc, char **argv)
+{
+    if (argc < 2) {
+        bool enabled = network_get_auto_connect();
+        ESP_LOGI(TAG, "Wi-Fi auto-connect is %s", enabled ? "ON" : "OFF");
+        return 0;
+    }
+    bool enable = false;
+    const char *opt = argv[1];
+    if (strcasecmp(opt, "on") == 0 || strcasecmp(opt, "enable") == 0 || strcmp(opt, "1") == 0) {
+        enable = true;
+    } else if (strcasecmp(opt, "off") == 0 || strcasecmp(opt, "disable") == 0 || strcmp(opt, "0") == 0) {
+        enable = false;
+    } else {
+        ESP_LOGW(TAG, "Usage: wifi_auto [on|off]");
+        return -1;
+    }
+    if (network_set_auto_connect(enable) != 0) {
+        ESP_LOGE(TAG, "Failed to update auto-connect setting");
+        return -1;
+    }
+    ESP_LOGI(TAG, "Wi-Fi auto-connect %s", enable ? "enabled" : "disabled");
+    if (!enable) {
+        ESP_LOGI(TAG, "当前连接保持，下次启动不会自动连接 Wi-Fi");
+    }
+    return 0;
 }
 
 static int capture_to_player_cli(int argc, char **argv)
@@ -312,6 +341,11 @@ static int init_console()
             .command = "wifi",
             .help = "wifi ssid psw\r\n",
             .func = wifi_cli,
+        },
+        {
+            .command = "wifi_auto",
+            .help = "wifi_auto [on|off]\r\n",
+            .func = wifi_auto_cli,
         },
         {
             .command = "m",
@@ -559,6 +593,13 @@ static void touch_keys_on_event(uint8_t code)
 void app_main(void)
 {
     esp_log_level_set("*", ESP_LOG_INFO);
+    esp_err_t nvs_ret = nvs_flash_init();
+    if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ESP_ERROR_CHECK(nvs_flash_init());
+    } else {
+        ESP_ERROR_CHECK(nvs_ret);
+    }
     media_lib_add_default_adapter();
     esp_capture_set_thread_scheduler(capture_scheduler);
     media_lib_thread_set_schedule_cb(thread_scheduler);

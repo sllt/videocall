@@ -65,6 +65,20 @@ bool network_is_connected(void);
  */
 int network_connect_wifi(const char *ssid, const char *password);
 
+/**
+ * @brief  Enable or disable automatic Wi-Fi connection on boot
+ *
+ * @param[in] enable  true to enable auto-connect, false to disable
+ *
+ * @return 0 on success, negative on failure
+ */
+int network_set_auto_connect(bool enable);
+
+/**
+ * @brief  Get auto-connect flag stored in NVS
+ */
+bool network_get_auto_connect(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -11,6 +11,7 @@
 #include <esp_log.h>
 #include <esp_system.h>
 #include <string.h>
+#include <stdint.h>
 #include <nvs_flash.h>
 #include <sys/param.h>
 #include "esp_netif.h"
@@ -48,9 +49,13 @@ bool network_is_connected(void)
 
 static wifi_config_t wifi_config;
 
-#define PART_NAME     "wifi-set"
-#define WIFI_SSID_KEY "ssid"
-#define WIFI_PSW_KEY  "psw"
+#define PART_NAME      "wifi-set"
+#define WIFI_SSID_KEY  "ssid"
+#define WIFI_PSW_KEY   "psw"
+#define WIFI_AUTO_KEY  "auto"
+
+static bool s_auto_connect = true;
+static bool s_connect_requested = true;
 
 static bool load_from_nvs(void)
 {
@@ -61,6 +66,11 @@ static bool load_from_nvs(void)
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Fail to open nvs ret %d", ret);
             break;
+        }
+        uint8_t auto_flag = 0;
+        ret = nvs_get_u8(wifi_nvs, WIFI_AUTO_KEY, &auto_flag);
+        if (ret == ESP_OK) {
+            s_auto_connect = auto_flag != 0;
         }
         size_t size = sizeof(wifi_config.sta.ssid);
         ret = nvs_get_str(wifi_nvs, WIFI_SSID_KEY, (char*)(wifi_config.sta.ssid), &size);
@@ -93,11 +103,22 @@ static void store_to_nvs(void)
         }
         ret = nvs_set_str(wifi_nvs, WIFI_SSID_KEY, (char*)(wifi_config.sta.ssid));
         if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Fail to store ssid ret %d", ret);
             break;
         }
         ret = nvs_set_str(wifi_nvs, WIFI_PSW_KEY, (char*)(wifi_config.sta.password));
         if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Fail to store password ret %d", ret);
             break;
+        }
+        ret = nvs_set_u8(wifi_nvs, WIFI_AUTO_KEY, s_auto_connect ? 1 : 0);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Fail to store auto flag ret %d", ret);
+            break;
+        }
+        ret = nvs_commit(wifi_nvs);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Fail to commit wifi settings ret %d", ret);
         }
     } while (0);
     if (wifi_nvs) {
@@ -109,11 +130,17 @@ static void event_handler(void *arg, esp_event_base_t event_base,
                           int32_t event_id, void *event_data)
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        if (s_connect_requested) {
+            esp_wifi_connect();
+        } else {
+            ESP_LOGI(TAG, "Wi-Fi started, auto-connect disabled");
+        }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         network_set_connected(false);
-        esp_wifi_connect();
-        ESP_LOGI(TAG, "retry to connect to the AP");
+        if (s_connect_requested) {
+            esp_wifi_connect();
+            ESP_LOGI(TAG, "retry to connect to the AP");
+        }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
@@ -155,6 +182,8 @@ int network_init(const char *ssid, const char *password, network_connect_cb cb)
             memcpy(wifi_config.sta.password, password, strlen(password) + 1);
         }
     }
+    s_connect_requested = s_auto_connect;
+    ESP_LOGI(TAG, "Wi-Fi auto-connect %s", s_auto_connect ? "enabled" : "disabled");
     connect_cb = cb;
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
@@ -179,12 +208,52 @@ int network_connect_wifi(const char *ssid, const char *password)
     if (password) {
         memcpy(wifi_config.sta.password, password, strlen(password) + 1);
     }
+    s_connect_requested = true;
     network_connected = false;
     esp_wifi_disconnect();
     esp_wifi_stop();
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
     return 0;
+}
+
+int network_set_auto_connect(bool enable)
+{
+    if (s_auto_connect == enable) {
+        return 0;
+    }
+    s_auto_connect = enable;
+    esp_err_t ret = ESP_OK;
+    nvs_handle_t wifi_nvs = 0;
+    do {
+        ret = nvs_open(PART_NAME, NVS_READWRITE, &wifi_nvs);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Fail to open nvs ret %d", ret);
+            break;
+        }
+        ret = nvs_set_u8(wifi_nvs, WIFI_AUTO_KEY, enable ? 1 : 0);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Fail to store auto flag ret %d", ret);
+            break;
+        }
+        ret = nvs_commit(wifi_nvs);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Fail to commit auto flag ret %d", ret);
+        }
+    } while (0);
+    if (wifi_nvs) {
+        nvs_close(wifi_nvs);
+    }
+    if (ret != ESP_OK) {
+        return -1;
+    }
+    ESP_LOGI(TAG, "Wi-Fi auto-connect %s", enable ? "enabled" : "disabled");
+    return 0;
+}
+
+bool network_get_auto_connect(void)
+{
+    return s_auto_connect;
 }
 
 #else
@@ -301,6 +370,17 @@ int network_connect_wifi(const char *ssid, const char *password)
 {
     ESP_LOGE(TAG, "Using ethernet now not support wifi config");
     return 0;
+}
+
+int network_set_auto_connect(bool enable)
+{
+    (void)enable;
+    return 0;
+}
+
+bool network_get_auto_connect(void)
+{
+    return true;
 }
 
 #endif
