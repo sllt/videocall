@@ -6,6 +6,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <stdint.h>
 
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -13,6 +14,7 @@
 #include "esp_efuse.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
+#include "esp_system.h"
 #include "mqtt_client.h"
 #include "nvs.h"
 #include "cJSON.h"
@@ -65,6 +67,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 static esp_err_t http_event_handler(esp_http_client_event_t *evt);
 static void handle_service_call(const char *service_id, const char *payload, int payload_len);
 static void send_service_response(const char *service_id, const char *request_id, cJSON *data, bool success, const char *message);
+static void restart_task(void *arg);
 
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 {
@@ -493,6 +496,91 @@ static void handle_service_call(const char *service_id, const char *payload, int
         cJSON_AddBoolToObject(data, "result", success && valid);
         cJSON_AddNumberToObject(data, "currentVolume", success && valid ? volume : -1);
         send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
+    } else if (strcmp(service_id, "joinRoom") == 0) {
+        const char *room_id = NULL;
+        const char *token = NULL;
+        int role = 1;
+        bool valid = false;
+        if (cJSON_IsObject(params)) {
+            room_id = cJSON_GetStringValue(cJSON_GetObjectItem(params, "roomId"));
+            token = cJSON_GetStringValue(cJSON_GetObjectItem(params, "token"));
+            cJSON *role_item = cJSON_GetObjectItem(params, "role");
+            if (role_item && cJSON_IsNumber(role_item)) {
+                role = role_item->valueint;
+            }
+            if (room_id && token) {
+                valid = true;
+            }
+        }
+        bool success = false;
+        const char *msg = "OK";
+        if (!valid) {
+            msg = "invalid params";
+        } else {
+            if (role < 0) role = 0;
+            char url[256];
+            snprintf(url, sizeof(url), "https://webrtc.uu-shequ.com/join/%s?token=%s&role=%d",
+                     room_id, token, role);
+            if (start_webrtc(url) == 0) {
+                success = true;
+            } else {
+                msg = "start webrtc failed";
+            }
+        }
+        cJSON *data = cJSON_CreateObject();
+        cJSON_AddBoolToObject(data, "result", success && valid);
+        cJSON_AddStringToObject(data, "message", msg);
+        send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
+    } else if (strcmp(service_id, "connectWifi") == 0) {
+        const char *ssid = NULL;
+        const char *password = NULL;
+        bool valid = false;
+        if (cJSON_IsObject(params)) {
+            ssid = cJSON_GetStringValue(cJSON_GetObjectItem(params, "ssid"));
+            password = cJSON_GetStringValue(cJSON_GetObjectItem(params, "password"));
+            if (ssid && password) {
+                valid = true;
+            }
+        }
+        bool success = false;
+        const char *msg = "OK";
+        if (!valid) {
+            msg = "invalid params";
+        } else {
+            if (network_connect_wifi(ssid, password) == 0) {
+                success = true;
+                network_set_auto_connect(true);
+            } else {
+                msg = "connect wifi failed";
+            }
+        }
+        cJSON *data = cJSON_CreateObject();
+        cJSON_AddBoolToObject(data, "result", success && valid);
+        cJSON_AddStringToObject(data, "connectedSsid", success && valid ? ssid : "");
+        cJSON_AddStringToObject(data, "message", msg);
+        send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
+    } else if (strcmp(service_id, "restart") == 0) {
+        int delay = 0;
+        if (cJSON_IsObject(params)) {
+            cJSON *delay_item = cJSON_GetObjectItem(params, "delay");
+            if (delay_item && cJSON_IsNumber(delay_item)) {
+                delay = delay_item->valueint;
+            }
+        }
+        if (delay < 0) delay = 0;
+        if (delay > 300) delay = 300;
+        time_t now = time(NULL);
+        time_t restart_time = now + delay;
+        char time_str[32];
+        struct tm tm_buf;
+        localtime_r(&restart_time, &tm_buf);
+        strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &tm_buf);
+        cJSON *data = cJSON_CreateObject();
+        cJSON_AddBoolToObject(data, "result", true);
+        cJSON_AddStringToObject(data, "restartTime", time_str);
+        send_service_response(service_id, req_id ? req_id : "", data, true, "OK");
+        int delay_ms = delay * 1000;
+        xTaskCreate(restart_task, "restart_task", 2048, (void *)(intptr_t)delay_ms, 5, NULL);
     } else {
         ESP_LOGW(TAG, "Unhandled service %s", service_id);
     }
@@ -545,4 +633,12 @@ void iot_client_stop(void)
     s_has_credentials = false;
     memset(&s_credentials, 0, sizeof(s_credentials));
     xSemaphoreGive(s_mutex);
+}
+static void restart_task(void *arg)
+{
+    int ms = (int)(intptr_t)arg;
+    if (ms > 0) {
+        vTaskDelay(pdMS_TO_TICKS(ms));
+    }
+    esp_restart();
 }
