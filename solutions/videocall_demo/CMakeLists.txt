@@ -13,4 +13,4 @@ list(APPEND EXTRA_COMPONENT_DIRS "../../components")
 
 list(APPEND EXTRA_COMPONENT_DIRS "../common")
 
-project(videocall_demo)
+project(videocall_demo VERSION 1.0.0)
