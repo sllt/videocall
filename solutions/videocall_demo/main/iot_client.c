@@ -17,6 +17,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_https_ota.h"
 #include "esp_system.h"
+#include "esp_app_desc.h"
 #include "mqtt_client.h"
 #include "nvs.h"
 #include "cJSON.h"
@@ -58,15 +59,22 @@ static const char *s_service_ids[] = {
 };
 
 static const char *OTA_UPGRADE_TOPIC_FMT = "/sys/%s/%s/ota/upgrade";
+#define PROP_NAMESPACE "iot-props"
+#define KEY_NETWORK_MODE "networkMode"
+#define KEY_ICE_MODE "iceMode"
 
 static esp_mqtt_client_handle_t s_mqtt = NULL;
 static TaskHandle_t             s_worker_task = NULL;
 static TaskHandle_t             s_ota_task = NULL;
+static TaskHandle_t             s_property_task = NULL;
 static bool                     s_stop_worker = false;
 static SemaphoreHandle_t        s_mutex;
 
 static iot_credentials_t s_credentials = { 0 };
 static bool              s_has_credentials = false;
+static bool              s_props_loaded = false;
+static int               s_network_mode = 0;
+static int               s_ice_mode = 0;
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
 static esp_err_t http_event_handler(esp_http_client_event_t *evt);
@@ -76,6 +84,11 @@ static void restart_task(void *arg);
 static void handle_ota_upgrade(const char *payload, int payload_len);
 static void send_ota_reply(const char *request_id, int code, const char *message);
 static void ota_download_task(void *arg);
+static void property_report_task(void *arg);
+static void schedule_property_report(bool immediate);
+static void load_property_state(void);
+static void save_property_value(const char *key, int value);
+static void publish_properties(void);
 
 typedef struct {
     char request_id[64];
@@ -338,6 +351,7 @@ static esp_err_t handle_mqtt_event(esp_mqtt_event_handle_t event)
         case MQTT_EVENT_CONNECTED:
             ESP_LOGI(TAG, "MQTT connected");
             subscribe_service_topics();
+            schedule_property_report(true);
             break;
         case MQTT_EVENT_DISCONNECTED:
             ESP_LOGW(TAG, "MQTT disconnected");
@@ -574,6 +588,70 @@ static void send_service_response(const char *service_id, const char *request_id
     free(payload);
 }
 
+static void load_property_state(void)
+{
+    if (s_props_loaded) {
+        return;
+    }
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(PROP_NAMESPACE, NVS_READONLY, &handle);
+    if (err == ESP_OK) {
+        uint8_t val = 0;
+        if (nvs_get_u8(handle, KEY_NETWORK_MODE, &val) == ESP_OK) {
+            s_network_mode = val;
+        }
+        if (nvs_get_u8(handle, KEY_ICE_MODE, &val) == ESP_OK) {
+            s_ice_mode = val;
+        }
+        nvs_close(handle);
+    }
+    s_props_loaded = true;
+}
+
+static void save_property_value(const char *key, int value)
+{
+    nvs_handle_t handle;
+    if (nvs_open(PROP_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    nvs_set_u8(handle, key, (uint8_t)value);
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+static void publish_properties(void)
+{
+    if (!s_mqtt) {
+        return;
+    }
+    load_property_state();
+    char topic[128];
+    snprintf(topic, sizeof(topic), "/sys/%s/%s/thing/property/post",
+             s_credentials.product_key, s_credentials.device_id);
+    cJSON *root = cJSON_CreateObject();
+    char id_buf[32];
+    uint32_t rand_id = esp_random();
+    snprintf(id_buf, sizeof(id_buf), "%08X", rand_id);
+    cJSON_AddStringToObject(root, "id", id_buf);
+    cJSON_AddStringToObject(root, "version", "1.0");
+    cJSON *params = cJSON_CreateObject();
+    cJSON_AddNumberToObject(params, "ringVolume", audio_get_volume_percent());
+    cJSON_AddBoolToObject(params, "soundEnabled", sound_control_is_enabled());
+    cJSON_AddNumberToObject(params, "networkMode", s_network_mode);
+    cJSON_AddNumberToObject(params, "iceMode", s_ice_mode);
+    const esp_app_desc_t *desc = esp_app_get_description();
+    cJSON_AddStringToObject(params, "firmwareVersion", desc ? desc->version : "unknown");
+    cJSON_AddItemToObject(root, "params", params);
+    char *payload = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!payload) {
+        return;
+    }
+    esp_mqtt_client_publish(s_mqtt, topic, payload, 0, 1, 0);
+    ESP_LOGI(TAG, "Property post -> %s", payload);
+    free(payload);
+}
+
 static void handle_service_call(const char *service_id, const char *payload, int payload_len)
 {
     if (!payload || payload_len <= 0) {
@@ -595,6 +673,7 @@ static void handle_service_call(const char *service_id, const char *payload, int
     }
     const char *req_id = cJSON_GetStringValue(cJSON_GetObjectItem(root, "id"));
     cJSON *params = cJSON_GetObjectItem(root, "params");
+    load_property_state();
     if (strcmp(service_id, "setSoundEnabled") == 0) {
         bool enable = true;
         bool valid = false;
@@ -626,6 +705,7 @@ static void handle_service_call(const char *service_id, const char *payload, int
         cJSON_AddBoolToObject(data, "result", success && valid);
         cJSON_AddBoolToObject(data, "currentStatus", current);
         send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
+        schedule_property_report(true);
     } else if (strcmp(service_id, "setRingVolume") == 0) {
         int volume = -1;
         bool valid = false;
@@ -653,6 +733,9 @@ static void handle_service_call(const char *service_id, const char *payload, int
         cJSON_AddBoolToObject(data, "result", success && valid);
         cJSON_AddNumberToObject(data, "currentVolume", success && valid ? volume : -1);
         send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
+        if (success && valid) {
+            schedule_property_report(true);
+        }
     } else if (strcmp(service_id, "joinRoom") == 0) {
         const char *room_id = NULL;
         const char *token = NULL;
@@ -707,6 +790,8 @@ static void handle_service_call(const char *service_id, const char *payload, int
             if (network_connect_wifi(ssid, password) == 0) {
                 success = true;
                 network_set_auto_connect(true);
+                s_network_mode = 0;
+                save_property_value(KEY_NETWORK_MODE, s_network_mode);
             } else {
                 msg = "connect wifi failed";
             }
@@ -716,6 +801,9 @@ static void handle_service_call(const char *service_id, const char *payload, int
         cJSON_AddStringToObject(data, "connectedSsid", success && valid ? ssid : "");
         cJSON_AddStringToObject(data, "message", msg);
         send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
+        if (success && valid) {
+            schedule_property_report(true);
+        }
     } else if (strcmp(service_id, "restart") == 0) {
         int delay = 0;
         if (cJSON_IsObject(params)) {
@@ -738,6 +826,62 @@ static void handle_service_call(const char *service_id, const char *payload, int
         send_service_response(service_id, req_id ? req_id : "", data, true, "OK");
         int delay_ms = delay * 1000;
         xTaskCreate(restart_task, "restart_task", 2048, (void *)(intptr_t)delay_ms, 5, NULL);
+    } else if (strcmp(service_id, "setNetworkMode") == 0) {
+        int mode = 0;
+        bool valid = false;
+        if (cJSON_IsObject(params)) {
+            cJSON *mode_item = cJSON_GetObjectItem(params, "mode");
+            if (mode_item && cJSON_IsNumber(mode_item)) {
+                mode = mode_item->valueint;
+                if (mode < 0) mode = 0;
+                if (mode > 1) mode = 1;
+                valid = true;
+            }
+        }
+        bool success = false;
+        const char *msg = "OK";
+        if (!valid) {
+            msg = "invalid params";
+        } else {
+            s_network_mode = mode;
+            save_property_value(KEY_NETWORK_MODE, s_network_mode);
+            success = true;
+        }
+        cJSON *data = cJSON_CreateObject();
+        cJSON_AddBoolToObject(data, "result", success && valid);
+        cJSON_AddNumberToObject(data, "currentMode", s_network_mode);
+        send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
+        if (success && valid) {
+            schedule_property_report(true);
+        }
+    } else if (strcmp(service_id, "setIceMode") == 0) {
+        int mode = 0;
+        bool valid = false;
+        if (cJSON_IsObject(params)) {
+            cJSON *mode_item = cJSON_GetObjectItem(params, "mode");
+            if (mode_item && cJSON_IsNumber(mode_item)) {
+                mode = mode_item->valueint;
+                if (mode < 0) mode = 0;
+                if (mode > 2) mode = 2;
+                valid = true;
+            }
+        }
+        bool success = false;
+        const char *msg = "OK";
+        if (!valid) {
+            msg = "invalid params";
+        } else {
+            s_ice_mode = mode;
+            save_property_value(KEY_ICE_MODE, s_ice_mode);
+            success = true;
+        }
+        cJSON *data = cJSON_CreateObject();
+        cJSON_AddBoolToObject(data, "result", success && valid);
+        cJSON_AddNumberToObject(data, "currentMode", s_ice_mode);
+        send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
+        if (success && valid) {
+            schedule_property_report(true);
+        }
     } else {
         ESP_LOGW(TAG, "Unhandled service %s", service_id);
     }
@@ -781,6 +925,10 @@ void iot_client_stop(void)
         vTaskDelete(s_worker_task);
         s_worker_task = NULL;
     }
+    if (s_property_task) {
+        vTaskDelete(s_property_task);
+        s_property_task = NULL;
+    }
     if (s_mqtt) {
         esp_mqtt_client_unregister_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler);
         esp_mqtt_client_stop(s_mqtt);
@@ -791,6 +939,34 @@ void iot_client_stop(void)
     memset(&s_credentials, 0, sizeof(s_credentials));
     xSemaphoreGive(s_mutex);
 }
+static void property_report_task(void *arg)
+{
+    const TickType_t interval = pdMS_TO_TICKS(60000);
+    while (1) {
+        if (!s_mqtt) {
+            break;
+        }
+        publish_properties();
+        vTaskDelay(interval);
+    }
+    s_property_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void schedule_property_report(bool immediate)
+{
+    if (immediate && s_mqtt) {
+        publish_properties();
+    }
+    if (!s_mqtt || s_property_task) {
+        return;
+    }
+    if (xTaskCreate(property_report_task, "prop_task", 4096, NULL, 4, &s_property_task) != pdPASS) {
+        s_property_task = NULL;
+        ESP_LOGW(TAG, "Failed to create property report task");
+    }
+}
+
 static void restart_task(void *arg)
 {
     int ms = (int)(intptr_t)arg;

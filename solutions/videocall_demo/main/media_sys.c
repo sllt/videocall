@@ -510,6 +510,12 @@ int audio_get_volume(void)
     return 0;
 }
 
+int audio_get_volume_percent(void)
+{
+    audio_settings_load();
+    return (int)(current_playback_volume + 0.5f);
+}
+
 int audio_set_volume(float volume)
 {
     audio_settings_load();

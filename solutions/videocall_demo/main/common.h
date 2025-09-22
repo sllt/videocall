@@ -76,6 +76,11 @@ int audio_volume_down(void);
 int audio_get_volume(void);
 
 /**
+ * @brief  Get playback volume percentage (0-100)
+ */
+int audio_get_volume_percent(void);
+
+/**
  * @brief  Set audio volume to specific level
  *
  * @param[in]  volume  Volume level (0.0 - 100.0)
