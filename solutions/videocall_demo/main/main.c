@@ -44,6 +44,7 @@
 #include "touch_keys.h"
 #include "message_led.h"
 #include "intercom_ui/ui/ui_clock_logic.h"
+#include "screen_brightness.h"
 
 
 static const char *TAG = "Webrtc_Test";
@@ -220,6 +221,27 @@ static int backlight_manual_cli(int argc, char **argv)
     return 0;
 }
 
+static int brightness_cli(int argc, char **argv)
+{
+    if (argc < 2) {
+        ESP_LOGI(TAG, "当前屏幕亮度: %u%%", (unsigned)screen_brightness_get());
+        return 0;
+    }
+    char *end = NULL;
+    long value = strtol(argv[1], &end, 10);
+    if (end == argv[1] || value < 0 || value > 100) {
+        ESP_LOGW(TAG, "用法: brightness [0-100]");
+        return -1;
+    }
+    esp_err_t err = screen_brightness_set((uint8_t)value);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "设置亮度失败: %s", esp_err_to_name(err));
+        return -1;
+    }
+    ESP_LOGI(TAG, "屏幕亮度已设置为 %ld%%", value);
+    return 0;
+}
+
 static int ek79007_test_cli(int argc, char **argv)
 {
     ESP_LOGI(TAG, "启动EK79007面板测试...");
@@ -381,6 +403,11 @@ static int init_console()
             .command = "backlight",
             .help = "Manual backlight control: backlight <gpio> <level>\r\n",
             .func = backlight_manual_cli,
+        },
+        {
+            .command = "brightness",
+            .help = "brightness [0-100]\r\n",
+            .func = brightness_cli,
         },
         {
             .command = "ek79007_test",
@@ -626,6 +653,7 @@ void app_main(void)
 
     // 再建立媒体系统（包含 av_render 的 LCD 渲染）
     media_sys_buildup();
+    ESP_ERROR_CHECK(screen_brightness_init());
 
     av_render_lvgl_set_parent(intercom_ui_get_video_layer());
     intercom_ui_set_video_active(false);

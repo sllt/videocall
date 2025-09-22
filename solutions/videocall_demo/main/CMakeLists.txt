@@ -12,6 +12,7 @@ set(SRCS
     "simple_ek79007_test.c"
     "lcd_diagnostic.c"
     "lcd_reinit.c"
+    "screen_brightness.c"
     "touch_keys.c"
     "message_led.c"
     "lvgl_home.c"
