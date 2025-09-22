@@ -466,6 +466,33 @@ static void handle_service_call(const char *service_id, const char *payload, int
         cJSON_AddBoolToObject(data, "result", success && valid);
         cJSON_AddBoolToObject(data, "currentStatus", current);
         send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
+    } else if (strcmp(service_id, "setRingVolume") == 0) {
+        int volume = -1;
+        bool valid = false;
+        if (cJSON_IsObject(params)) {
+            cJSON *vol = cJSON_GetObjectItem(params, "volume");
+            if (vol && cJSON_IsNumber(vol)) {
+                volume = vol->valueint;
+                if (volume < 0) volume = 0;
+                if (volume > 100) volume = 100;
+                valid = true;
+            }
+        }
+        bool success = false;
+        const char *msg = "OK";
+        if (!valid) {
+            msg = "invalid params";
+        } else {
+            if (audio_set_volume((float)volume) == 0) {
+                success = true;
+            } else {
+                msg = "set volume failed";
+            }
+        }
+        cJSON *data = cJSON_CreateObject();
+        cJSON_AddBoolToObject(data, "result", success && valid);
+        cJSON_AddNumberToObject(data, "currentVolume", success && valid ? volume : -1);
+        send_service_response(service_id, req_id ? req_id : "", data, success && valid, msg);
     } else {
         ESP_LOGW(TAG, "Unhandled service %s", service_id);
     }
