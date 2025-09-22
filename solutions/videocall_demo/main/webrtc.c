@@ -8,13 +8,17 @@
 */
 
 #include "esp_webrtc.h"
+#include <string.h>
 #include "media_lib_os.h"
 #include "driver/gpio.h"
 #include "common.h"
+#include "message_led.h"
 #include "esp_log.h"
 #include "esp_webrtc_defaults.h"
 #include "esp_peer_default.h"
 #include "media_lib_os.h"
+#include "intercom_ui/intercom_ui.h"
+#include "av_render_default.h"
 
 #define TAG "VIDEO_CALL"
 
@@ -40,13 +44,6 @@
     esp_webrtc_send_custom_data(webrtc, ESP_WEBRTC_CUSTOM_DATA_VIA_SIGNALING, (uint8_t *)cmd, strlen(cmd))
 
 typedef enum {
-    VIDEO_CALL_STATE_NONE,
-    VIDEO_CALL_STATE_RINGING,
-    VIDEO_CALL_STATE_CONNECTING,
-    VIDEO_CALL_STATE_CONNECTED,
-} video_call_state_t;
-
-typedef enum {
     VIDEO_CALL_TONE_RING,
     VIDEO_CALL_TONE_OPEN_DOOR,
 } video_call_tone_type_t;
@@ -61,6 +58,40 @@ static esp_webrtc_handle_t webrtc;
 static bool                video_call_initiator;
 static video_call_state_t  video_call_state;
 static bool                monitor_key;
+
+static const char *DEFAULT_VISITOR_NAME = "访客来访";
+static const char *DEFAULT_PEER_NAME    = "对端终端";
+
+static void intercom_update_state(video_call_state_t new_state, video_call_state_t prev_state)
+{
+    switch (new_state) {
+        case VIDEO_CALL_STATE_NONE:
+            if (prev_state == VIDEO_CALL_STATE_CONNECTED) {
+                intercom_ui_show_call_ended();
+            }
+            intercom_ui_show_idle();
+            intercom_ui_set_video_active(false);
+            av_render_lvgl_set_parent(NULL);
+            break;
+        case VIDEO_CALL_STATE_RINGING:
+        case VIDEO_CALL_STATE_CONNECTING:
+            if (video_call_initiator) {
+                intercom_ui_show_calling(DEFAULT_PEER_NAME);
+            } else {
+                intercom_ui_show_incoming(DEFAULT_VISITOR_NAME);
+            }
+            intercom_ui_set_video_active(false);
+            av_render_lvgl_set_parent(intercom_ui_get_video_layer());
+            break;
+        case VIDEO_CALL_STATE_CONNECTED:
+            intercom_ui_show_in_call(video_call_initiator ? DEFAULT_PEER_NAME : DEFAULT_VISITOR_NAME);
+            intercom_ui_set_video_active(true);
+            av_render_lvgl_set_parent(intercom_ui_get_video_layer());
+            break;
+        default:
+            break;
+    }
+}
 
 extern const uint8_t ring_music_start[] asm("_binary_ring_aac_start");
 extern const uint8_t ring_music_end[] asm("_binary_ring_aac_end");
@@ -83,6 +114,7 @@ int play_tone_int(int t)
 
 static void video_call_change_state(video_call_state_t state)
 {
+    video_call_state_t previous_state = video_call_state;
     video_call_state = state;
     if (state == VIDEO_CALL_STATE_CONNECTING || state == VIDEO_CALL_STATE_NONE) {
         stop_music();
@@ -91,6 +123,12 @@ static void video_call_change_state(video_call_state_t state)
     if (state == VIDEO_CALL_STATE_NONE) {
         video_call_initiator = false;
     }
+    if (state == VIDEO_CALL_STATE_RINGING) {
+        message_led_start_red_blink();
+    } else {
+        message_led_set_blue();
+    }
+    intercom_update_state(state, previous_state);
 }
 
 static int video_call_on_cmd(esp_webrtc_custom_data_via_t via, uint8_t *data, int size, void *ctx)
@@ -126,8 +164,12 @@ static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
 {
     if (event->type == ESP_WEBRTC_EVENT_CONNECTED) {
         video_call_change_state(VIDEO_CALL_STATE_CONNECTED);
-    } else if (event->type == ESP_WEBRTC_EVENT_CONNECT_FAILED || event->type == ESP_WEBRTC_EVENT_DISCONNECTED) {
+    } else if (event->type == ESP_WEBRTC_EVENT_CONNECT_FAILED) {
         video_call_change_state(VIDEO_CALL_STATE_NONE);
+    } else if (event->type == ESP_WEBRTC_EVENT_DISCONNECTED) {
+        if (video_call_state == VIDEO_CALL_STATE_CONNECTED) {
+            video_call_change_state(VIDEO_CALL_STATE_NONE);
+        }
     }
     return 0;
 }
@@ -152,6 +194,42 @@ void key_pressed(void)
         esp_webrtc_enable_peer_connection(webrtc, false);
         video_call_change_state(VIDEO_CALL_STATE_NONE);
     }
+}
+
+static void webrtc_reject_call(void)
+{
+    if (video_call_state == VIDEO_CALL_STATE_CONNECTED) {
+        ESP_LOGI(TAG, "Hang off now");
+        SEND_CMD(webrtc, VIDEO_CALL_CALL_DENIED_CMD);
+        esp_webrtc_enable_peer_connection(webrtc, false);
+        video_call_change_state(VIDEO_CALL_STATE_NONE);
+    } else if (video_call_state >= VIDEO_CALL_STATE_RINGING) {
+        ESP_LOGI(TAG, "Reject call in state %d", video_call_state);
+        SEND_CMD(webrtc, VIDEO_CALL_CALL_DENIED_CMD);
+        esp_webrtc_enable_peer_connection(webrtc, false);
+        video_call_change_state(VIDEO_CALL_STATE_NONE);
+    }
+}
+
+void webrtc_ui_answer(void *ctx)
+{
+    (void)ctx;
+    if (video_call_state == VIDEO_CALL_STATE_CONNECTED) {
+        return;
+    }
+    key_pressed();
+}
+
+void webrtc_ui_hangup(void *ctx)
+{
+    (void)ctx;
+    webrtc_reject_call();
+}
+
+void webrtc_ui_open_door(void *ctx)
+{
+    (void)ctx;
+    ESP_LOGI(TAG, "Door open request (not implemented)");
 }
 
 static void key_monitor_thread(void *arg)
@@ -211,6 +289,17 @@ int start_webrtc(char *url)
     media_lib_thread_handle_t key_thread;
     media_lib_thread_create_from_scheduler(&key_thread, "Key", key_monitor_thread, NULL);
     // Set data channel size for video packets
+    static char turn_url[] = "turn:turn.uu-shequ.com:3478";
+    static char turn_user[] = "sllt";
+    static char turn_pwd[] = "uukj2025";
+    static esp_peer_ice_server_cfg_t turn_servers[] = {
+        {
+            .stun_url = turn_url,
+            .user = turn_user,
+            .psw = turn_pwd,
+        },
+    };
+
     esp_peer_default_cfg_t peer_default_cfg = {
         .data_ch_cfg = {
             .send_cache_size = VIDEO_CALL_DATA_CH_SEND_CACHE_SIZE,
@@ -237,6 +326,8 @@ int start_webrtc(char *url)
             .video_over_data_channel = true, // MJPEG video transfer over data channel
             .extra_cfg = &peer_default_cfg,
             .extra_size = sizeof(peer_default_cfg),
+            .server_lists = turn_servers,
+            .server_num = 1,
         },
         .signaling_cfg = {
             .signal_url = url,
@@ -285,4 +376,14 @@ int stop_webrtc(void)
         esp_webrtc_close(handle);
     }
     return 0;
+}
+
+video_call_state_t video_call_get_state(void)
+{
+    return video_call_state;
+}
+
+bool video_call_is_initiator(void)
+{
+    return video_call_initiator;
 }

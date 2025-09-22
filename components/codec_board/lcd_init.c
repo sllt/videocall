@@ -18,9 +18,83 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_ili9881c.h"
+#if __has_include("esp_lcd_jd9165.h")
+#include "esp_lcd_jd9165.h"
+#define LCD_HAS_JD9165 1
+#else
+#define LCD_HAS_JD9165 0
+#endif
 #include "esp_ldo_regulator.h"
 #include "soc/mipi_dsi_bridge_struct.h"
 #include "esp_lcd_ek79007.h"
+#endif
+
+#if CONFIG_IDF_TARGET_ESP32P4 && LCD_HAS_JD9165
+static const jd9165_lcd_init_cmd_t s_jd9165_vendor_init_cmds[] = {
+    {0x30, (uint8_t []){0x00}, 1, 0},
+    {0xF7, (uint8_t []){0x49, 0x61, 0x02, 0x00}, 4, 0},
+    {0x30, (uint8_t []){0x01}, 1, 0},
+    {0x04, (uint8_t []){0x0C}, 1, 0},
+    {0x05, (uint8_t []){0x08}, 1, 0},
+    {0x0B, (uint8_t []){0x11}, 1, 0},
+    {0x20, (uint8_t []){0x04}, 1, 0},
+    {0x1F, (uint8_t []){0x00}, 1, 0},
+    {0x23, (uint8_t []){0x38}, 1, 0},
+    {0x28, (uint8_t []){0x18}, 1, 0},
+    {0x29, (uint8_t []){0x29}, 1, 0},
+    {0x2A, (uint8_t []){0x01}, 1, 0},
+    {0x2B, (uint8_t []){0x29}, 1, 0},
+    {0x2C, (uint8_t []){0x01}, 1, 0},
+    {0x30, (uint8_t []){0x02}, 1, 0},
+    {0x00, (uint8_t []){0x05}, 1, 0},
+    {0x01, (uint8_t []){0x22}, 1, 0},
+    {0x02, (uint8_t []){0x08}, 1, 0},
+    {0x03, (uint8_t []){0x12}, 1, 0},
+    {0x04, (uint8_t []){0x16}, 1, 0},
+    {0x05, (uint8_t []){0x64}, 1, 0},
+    {0x06, (uint8_t []){0x00}, 1, 0},
+    {0x07, (uint8_t []){0x00}, 1, 0},
+    {0x08, (uint8_t []){0x78}, 1, 0},
+    {0x09, (uint8_t []){0x00}, 1, 0},
+    {0x0A, (uint8_t []){0x04}, 1, 0},
+    {0x0B, (uint8_t []){0x16, 0x17, 0x0B, 0x0D, 0x0D, 0x0D, 0x11, 0x10, 0x07, 0x07, 0x09}, 11, 0},
+    {0x0C, (uint8_t []){0x09, 0x1E, 0x1E, 0x1C, 0x1C, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D}, 11, 0},
+    {0x0D, (uint8_t []){0x0A, 0x05, 0x0B, 0x0D, 0x0D, 0x0D, 0x11, 0x10, 0x06, 0x06, 0x08}, 11, 0},
+    {0x0E, (uint8_t []){0x08, 0x1F, 0x1F, 0x1D, 0x1D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D}, 11, 0},
+    {0x0F, (uint8_t []){0x0A, 0x05, 0x0D, 0x0B, 0x0D, 0x0D, 0x11, 0x10, 0x1D, 0x1D, 0x1F}, 11, 0},
+    {0x10, (uint8_t []){0x1F, 0x08, 0x08, 0x06, 0x06, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D}, 11, 0},
+    {0x11, (uint8_t []){0x16, 0x17, 0x0D, 0x0B, 0x0D, 0x0D, 0x11, 0x10, 0x1C, 0x1C, 0x1E}, 11, 0},
+    {0x12, (uint8_t []){0x1E, 0x09, 0x09, 0x07, 0x07, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D}, 11, 0},
+    {0x13, (uint8_t []){0x00, 0x00, 0x00, 0x00}, 4, 0},
+    {0x14, (uint8_t []){0x00, 0x00, 0x41, 0x41}, 4, 0},
+    {0x15, (uint8_t []){0x00, 0x00, 0x00, 0x00}, 4, 0},
+    {0x17, (uint8_t []){0x00}, 1, 0},
+    {0x18, (uint8_t []){0x85}, 1, 0},
+    {0x19, (uint8_t []){0x06, 0x09}, 2, 0},
+    {0x1A, (uint8_t []){0x05, 0x08}, 2, 0},
+    {0x1B, (uint8_t []){0x0A, 0x04}, 2, 0},
+    {0x26, (uint8_t []){0x00}, 1, 0},
+    {0x27, (uint8_t []){0x00}, 1, 0},
+    {0x30, (uint8_t []){0x06}, 1, 0},
+    {0x12, (uint8_t []){0x3F, 0x26, 0x27, 0x35, 0x2D, 0x34, 0x3F, 0x3F, 0x3F, 0x35, 0x2A, 0x20, 0x16, 0x08}, 14, 0},
+    {0x13, (uint8_t []){0x3F, 0x26, 0x28, 0x35, 0x27, 0x29, 0x29, 0x2F, 0x35, 0x2F, 0x26, 0x20, 0x16, 0x08}, 14, 0},
+    {0x30, (uint8_t []){0x0A}, 1, 0},
+    {0x02, (uint8_t []){0x4F}, 1, 0},
+    {0x0B, (uint8_t []){0x40}, 1, 0},
+    {0x30, (uint8_t []){0x0D}, 1, 0},
+    {0x0D, (uint8_t []){0x04}, 1, 0},
+    {0x10, (uint8_t []){0x0C}, 1, 0},
+    {0x11, (uint8_t []){0x0C}, 1, 0},
+    {0x12, (uint8_t []){0x0C}, 1, 0},
+    {0x13, (uint8_t []){0x0C}, 1, 0},
+    {0x30, (uint8_t []){0x00}, 1, 0},
+    {0x11, NULL, 0, 120},
+    {0x29, NULL, 0, 20},
+};
+#endif
+
+#ifndef LCD_HAS_JD9165
+#define LCD_HAS_JD9165 0
 #endif
 
 #include "freertos/FreeRTOS.h"
@@ -237,11 +311,24 @@ static int _init_mipi_lcd(lcd_cfg_t *cfg)
     power_on_dsi(mipi_cfg);
     // create MIPI DSI bus first, it will initialize the DSI PHY as well
     esp_lcd_dsi_bus_handle_t mipi_dsi_bus;
+#if LCD_HAS_JD9165
+    esp_lcd_dsi_bus_config_t jd_bus_default = JD9165_PANEL_BUS_DSI_2CH_CONFIG();
+#endif
     esp_lcd_dsi_bus_config_t bus_config = {
         .bus_id = 0,
-        .num_data_lanes = mipi_cfg->lane_num,
+        .num_data_lanes = mipi_cfg->lane_num ? mipi_cfg->lane_num :
+#if LCD_HAS_JD9165
+            (cfg->controller == LCD_CONTROLLER_TYPE_JD9165 ? jd_bus_default.num_data_lanes : 2),
+#else
+            2,
+#endif
         .phy_clk_src = MIPI_DSI_PHY_CLK_SRC_DEFAULT,
-        .lane_bit_rate_mbps = mipi_cfg->lane_bitrate,
+        .lane_bit_rate_mbps = mipi_cfg->lane_bitrate ? mipi_cfg->lane_bitrate :
+#if LCD_HAS_JD9165
+            (cfg->controller == LCD_CONTROLLER_TYPE_JD9165 ? jd_bus_default.lane_bit_rate_mbps : 750),
+#else
+            750,
+#endif
     };
     ret = esp_lcd_new_dsi_bus(&bus_config, &mipi_dsi_bus);
     RETURN_ON_ERR(ret);
@@ -255,21 +342,65 @@ static int _init_mipi_lcd(lcd_cfg_t *cfg)
     };
     ret = esp_lcd_new_panel_io_dbi(mipi_dsi_bus, &dbi_config, &mipi_dbi_io);
     RETURN_ON_ERR(ret);
+#if LCD_HAS_JD9165
+    static const esp_lcd_dpi_panel_config_t jd_dpi_default = JD9165_1024_600_PANEL_60HZ_DPI_CONFIG(
+        LCD_COLOR_PIXEL_FORMAT_RGB565);
+#endif
     esp_lcd_dpi_panel_config_t dpi_config = {
-        .num_fbs = mipi_cfg->fb_num,
+        .num_fbs = mipi_cfg->fb_num ? mipi_cfg->fb_num :
+#if LCD_HAS_JD9165
+            (cfg->controller == LCD_CONTROLLER_TYPE_JD9165 ? jd_dpi_default.num_fbs : 2),
+#else
+            2,
+#endif
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
-        .dpi_clock_freq_mhz = mipi_cfg->dpi_clk,
+        .dpi_clock_freq_mhz = mipi_cfg->dpi_clk ? mipi_cfg->dpi_clk :
+#if LCD_HAS_JD9165
+            (cfg->controller == LCD_CONTROLLER_TYPE_JD9165 ? jd_dpi_default.dpi_clock_freq_mhz : 51),
+#else
+            60,
+#endif
         .pixel_format = mipi_cfg->bit_depth == 24 ? LCD_COLOR_PIXEL_FORMAT_RGB888 : LCD_COLOR_PIXEL_FORMAT_RGB565,
         .video_timing = {
             .h_size = cfg->width,
             .v_size = cfg->height,
-            .hsync_back_porch = mipi_cfg->dsi_hbp,
-            .hsync_pulse_width = mipi_cfg->dsi_hsync,
-            .hsync_front_porch = mipi_cfg->dsi_hfp,
-            .vsync_back_porch = mipi_cfg->dsi_vbp,
-            .vsync_pulse_width = mipi_cfg->dsi_vsync,
-            .vsync_front_porch = mipi_cfg->dsi_vfp,
+            .hsync_back_porch = mipi_cfg->dsi_hbp ? mipi_cfg->dsi_hbp :
+#if LCD_HAS_JD9165
+                (cfg->controller == LCD_CONTROLLER_TYPE_JD9165 ? jd_dpi_default.video_timing.hsync_back_porch : 160),
+#else
+                160,
+#endif
+            .hsync_pulse_width = mipi_cfg->dsi_hsync ? mipi_cfg->dsi_hsync :
+#if LCD_HAS_JD9165
+                (cfg->controller == LCD_CONTROLLER_TYPE_JD9165 ? jd_dpi_default.video_timing.hsync_pulse_width : 24),
+#else
+                20,
+#endif
+            .hsync_front_porch = mipi_cfg->dsi_hfp ? mipi_cfg->dsi_hfp :
+#if LCD_HAS_JD9165
+                (cfg->controller == LCD_CONTROLLER_TYPE_JD9165 ? jd_dpi_default.video_timing.hsync_front_porch : 160),
+#else
+                160,
+#endif
+            .vsync_back_porch = mipi_cfg->dsi_vbp ? mipi_cfg->dsi_vbp :
+#if LCD_HAS_JD9165
+                (cfg->controller == LCD_CONTROLLER_TYPE_JD9165 ? jd_dpi_default.video_timing.vsync_back_porch : 21),
+#else
+                12,
+#endif
+            .vsync_pulse_width = mipi_cfg->dsi_vsync ? mipi_cfg->dsi_vsync :
+#if LCD_HAS_JD9165
+                (cfg->controller == LCD_CONTROLLER_TYPE_JD9165 ? jd_dpi_default.video_timing.vsync_pulse_width : 2),
+#else
+                2,
+#endif
+            .vsync_front_porch = mipi_cfg->dsi_vfp ? mipi_cfg->dsi_vfp :
+#if LCD_HAS_JD9165
+                (cfg->controller == LCD_CONTROLLER_TYPE_JD9165 ? jd_dpi_default.video_timing.vsync_front_porch : 12),
+#else
+                20,
+#endif
         },
         .flags.use_dma2d = true,
     };
@@ -278,6 +409,25 @@ static int _init_mipi_lcd(lcd_cfg_t *cfg)
         .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
         .reset_gpio_num = cfg->reset_pin,
     };
+#if LCD_HAS_JD9165
+    if (cfg->controller == LCD_CONTROLLER_TYPE_JD9165) {
+        jd9165_vendor_config_t vendor_config = {
+            .init_cmds = s_jd9165_vendor_init_cmds,
+            .init_cmds_size = sizeof(s_jd9165_vendor_init_cmds) / sizeof(s_jd9165_vendor_init_cmds[0]),
+            .mipi_config = {
+                .dsi_bus = mipi_dsi_bus,
+                .dpi_config = &dpi_config,
+            },
+        };
+        panel_config.vendor_config = &vendor_config;
+        ret = esp_lcd_new_panel_jd9165(mipi_dbi_io, &panel_config, &panel_handle);
+    } else
+#else
+    if (cfg->controller == LCD_CONTROLLER_TYPE_JD9165) {
+        ESP_LOGE(TAG, "JD9165 panel requested but driver not available");
+        return -1;
+    } else
+#endif
     if (cfg->width == 1024 && cfg->height == 600) {
         ESP_LOGI(TAG, "Install EK79007 LCD control panel");
         esp_lcd_dpi_panel_config_t dpi_config = EK79007_1024_600_PANEL_60HZ_CONFIG(LCD_COLOR_PIXEL_FORMAT_RGB565);
@@ -324,6 +474,24 @@ static int _init_lcd(lcd_cfg_t *cfg)
             return ret;
         }
     }
+
+    if (cfg->ctrl_pin >= 0) {
+        ESP_LOGI(TAG, "Turn on LCD backlight on GPIO %d", cfg->ctrl_pin);
+        gpio_config_t bk_gpio_config = {
+            .mode = GPIO_MODE_OUTPUT,
+            .pin_bit_mask = 1ULL << cfg->ctrl_pin,
+        };
+        if (gpio_config(&bk_gpio_config) == ESP_OK) {
+            if (gpio_set_level(cfg->ctrl_pin, 1) == ESP_OK) {
+                ESP_LOGI(TAG, "LCD backlight enabled on GPIO %d", cfg->ctrl_pin);
+            } else {
+                ESP_LOGE(TAG, "Failed to set backlight GPIO %d level", cfg->ctrl_pin);
+            }
+        } else {
+            ESP_LOGE(TAG, "Failed to configure backlight GPIO %d", cfg->ctrl_pin);
+        }
+    }
+
     // Config reset and ctrl gpio dir
     if (cfg->reset_pin >= 0) {
         set_pin_dir(cfg->reset_pin, true);

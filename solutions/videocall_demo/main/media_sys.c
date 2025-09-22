@@ -9,6 +9,7 @@
 
 #include "codec_init.h"
 #include "codec_board.h"
+#include <string.h>
 #if CONFIG_IDF_TARGET_ESP32P4
 #include "esp_video_init.h"
 #endif
@@ -24,7 +25,9 @@
 #include "esp_video_dec_default.h"
 #include "esp_audio_dec_default.h"
 #include "esp_capture_defaults.h"
+#include "esp_capture.h"
 #include "esp_capture_sink.h"
+#include "esp_codec_dev.h"
 
 #define TAG "MEDIA_SYS"
 
@@ -132,8 +135,12 @@ static esp_capture_video_src_if_t *create_video_source(void)
 
 static int build_capture_system(void)
 {
+    capture_sys.capture_handle = NULL;
     capture_sys.vid_src = create_video_source();
-    RET_ON_NULL(capture_sys.vid_src, -1);
+    if (capture_sys.vid_src == NULL) {
+        ESP_LOGW(TAG, "Video source not detected, capture path disabled");
+        return 0;
+    }
 
     esp_capture_audio_dev_src_cfg_t codec_cfg = {
         .record_handle = get_record_handle(),
@@ -146,11 +153,15 @@ static int build_capture_system(void)
         .audio_src = capture_sys.aud_src,
         .video_src = capture_sys.vid_src,
     };
-    esp_capture_open(&cfg, &capture_sys.capture_handle);
+    if (esp_capture_open(&cfg, &capture_sys.capture_handle) != ESP_CAPTURE_ERR_OK) {
+        ESP_LOGE(TAG, "Failed to open capture pipeline");
+        capture_sys.capture_handle = NULL;
+        return -1;
+    }
     return 0;
 }
 
-static int build_player_system()
+static int build_player_system(void)
 {
     i2s_render_cfg_t i2s_cfg = {
         .fixed_clock = true,
@@ -161,10 +172,7 @@ static int build_player_system()
         ESP_LOGE(TAG, "Fail to create audio render");
         return -1;
     }
-    lcd_render_cfg_t lcd_cfg = {
-        .lcd_handle = board_get_lcd_handle(),
-    };
-    player_sys.video_render = av_render_alloc_lcd_render(&lcd_cfg);
+    player_sys.video_render = av_render_alloc_lvgl_render();
     if (player_sys.video_render == NULL) {
         ESP_LOGE(TAG, "Fail to create video render");
         return -1;
@@ -174,9 +182,10 @@ static int build_player_system()
         .video_render = player_sys.video_render,
         .audio_raw_fifo_size = 4096,
         .audio_render_fifo_size = 6 * 1024,
-        .video_raw_fifo_size = 500 * 1024,
+        .video_raw_fifo_size = 1500 * 1024,
         .allow_drop_data = false,
-        //.video_render_fifo_size = 4*1024,
+        .pause_on_first_frame = false,
+        .sync_mode = AV_RENDER_SYNC_NONE,
     };
     player_sys.player = av_render_open(&render_cfg);
     if (player_sys.player == NULL) {
@@ -209,6 +218,11 @@ int media_sys_get_provider(esp_webrtc_media_provider_t *provide)
 
 int test_capture_to_player(void)
 {
+    if (capture_sys.capture_handle == NULL) {
+        ESP_LOGW(TAG, "Capture pipeline not ready");
+        return -1;
+    }
+
     esp_capture_sink_cfg_t sink_cfg = {
         .audio_info = {
             .format_id = ESP_CAPTURE_FMT_ID_G711A,
@@ -216,7 +230,12 @@ int test_capture_to_player(void)
             .channel = 1,
             .bits_per_sample = 16,
         },
-        .video_info = { .format_id = ESP_CAPTURE_FMT_ID_MJPEG, .width = VIDEO_WIDTH, .height = VIDEO_HEIGHT, .fps = 20 },
+        .video_info = {
+            .format_id = ESP_CAPTURE_FMT_ID_MJPEG,
+            .width = VIDEO_WIDTH,
+            .height = VIDEO_HEIGHT,
+            .fps = 20,
+        },
     };
     // Create capture
     esp_capture_sink_handle_t capture_path = NULL;
@@ -344,7 +363,7 @@ int play_music(const uint8_t *data, int size, int duration)
     return 0;
 }
 
-int stop_music()
+int stop_music(void)
 {
     if (music_playing) {
         music_stopping = true;
@@ -353,4 +372,109 @@ int stop_music()
         }
     }
     return 0;
+}
+
+// 音量控制相关函数
+static float current_playback_volume = 70.0f;  // 默认播放音量70%
+static float current_record_gain = 50.0f;     // 默认录音增益50%
+
+int audio_volume_up(void)
+{
+    esp_codec_dev_handle_t playback_handle = get_playback_handle();
+    if (playback_handle == NULL) {
+        ESP_LOGE(TAG, "Failed to get playback handle");
+        return -1;
+    }
+
+    current_playback_volume += 10.0f;
+    if (current_playback_volume > 100.0f) {
+        current_playback_volume = 100.0f;
+    }
+
+    esp_err_t ret = esp_codec_dev_set_out_vol(playback_handle, current_playback_volume);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "Volume increased to %.1f%%", current_playback_volume);
+    } else {
+        ESP_LOGE(TAG, "Failed to set volume: %s", esp_err_to_name(ret));
+        return -1;
+    }
+    return 0;
+}
+
+int audio_volume_down(void)
+{
+    esp_codec_dev_handle_t playback_handle = get_playback_handle();
+    if (playback_handle == NULL) {
+        ESP_LOGE(TAG, "Failed to get playback handle");
+        return -1;
+    }
+
+    current_playback_volume -= 10.0f;
+    if (current_playback_volume < 0.0f) {
+        current_playback_volume = 0.0f;
+    }
+
+    esp_err_t ret = esp_codec_dev_set_out_vol(playback_handle, current_playback_volume);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "Volume decreased to %.1f%%", current_playback_volume);
+    } else {
+        ESP_LOGE(TAG, "Failed to set volume: %s", esp_err_to_name(ret));
+        return -1;
+    }
+    return 0;
+}
+
+int audio_get_volume(void)
+{
+    ESP_LOGI(TAG, "Current playback volume: %.1f%%", current_playback_volume);
+    ESP_LOGI(TAG, "Current record gain: %.1f%%", current_record_gain);
+    return 0;
+}
+
+int audio_set_volume(float volume)
+{
+    esp_codec_dev_handle_t playback_handle = get_playback_handle();
+    if (playback_handle == NULL) {
+        ESP_LOGE(TAG, "Failed to get playback handle");
+        return -1;
+    }
+
+    if (volume < 0.0f) {
+        volume = 0.0f;
+    }
+    if (volume > 100.0f) {
+        volume = 100.0f;
+    }
+
+    esp_err_t ret = esp_codec_dev_set_out_vol(playback_handle, volume);
+    if (ret == ESP_OK) {
+        current_playback_volume = volume;
+        ESP_LOGI(TAG, "Volume set to %.1f%%", current_playback_volume);
+    } else {
+        ESP_LOGE(TAG, "Failed to set volume: %s", esp_err_to_name(ret));
+        return -1;
+    }
+    return 0;
+}
+
+int audio_volume_cycle(void)
+{
+    esp_codec_dev_handle_t playback_handle = get_playback_handle();
+    if (playback_handle == NULL) {
+        ESP_LOGE(TAG, "Failed to get playback handle");
+        return -1;
+    }
+
+    current_playback_volume += 10.0f;
+    if (current_playback_volume > 100.0f) {
+        current_playback_volume = 0.0f;
+    }
+
+    esp_err_t ret = esp_codec_dev_set_out_vol(playback_handle, current_playback_volume);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to set volume: %s", esp_err_to_name(ret));
+        return -1;
+    }
+    ESP_LOGI(TAG, "Volume cycled to %.1f%%", current_playback_volume);
+    return (int)current_playback_volume;
 }

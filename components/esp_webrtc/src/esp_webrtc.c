@@ -35,6 +35,7 @@
 #include "esp_codec_dev.h"
 #include "esp_webrtc_defaults.h"
 #include "esp_capture_sink.h"
+#include <ctype.h>
 
 #define AUDIO_FRAME_INTERVAL (20)
 #define STR_SAME(a, b)       (strncmp(a, b, sizeof(b) - 1) == 0)
@@ -253,11 +254,168 @@ static int pc_on_state(esp_peer_state_t state, void *ctx)
     return 0;
 }
 
+static char *clone_and_sanitize_candidate_msg(const esp_peer_msg_t *msg, size_t *out_len)
+{
+    if (msg == NULL || msg->data == NULL) {
+        return NULL;
+    }
+    const char *src = (const char *)msg->data;
+    size_t      src_len = msg->size > 0 ? (size_t)msg->size : strlen(src);
+    bool        need_process = false;
+    if (msg->type == ESP_PEER_MSG_TYPE_CANDIDATE) {
+        need_process = true;
+    } else if (msg->type == ESP_PEER_MSG_TYPE_SDP && strstr(src, "a=candidate:") != NULL) {
+        need_process = true;
+    }
+    if (!need_process) {
+        return NULL;
+    }
+
+    size_t cap = src_len + 64;
+    char  *dst = malloc(cap + 1);
+    if (dst == NULL) {
+        return NULL;
+    }
+
+    char   base_ip[64] = "";
+    int    base_port   = 0;
+    size_t written     = 0;
+
+    const char *ptr = src;
+    const char *end = src + src_len;
+    while (ptr < end) {
+        const char *line_end = memchr(ptr, '\n', end - ptr);
+        size_t       line_len = line_end ? (size_t)(line_end - ptr) : (size_t)(end - ptr);
+        bool         has_newline = line_end != NULL;
+
+        char stack_buf[512];
+        char *line_buf = stack_buf;
+        if (line_len >= sizeof(stack_buf)) {
+            line_buf = malloc(line_len + 1);
+            if (line_buf == NULL) {
+                free(dst);
+                return NULL;
+            }
+        }
+        memcpy(line_buf, ptr, line_len);
+        line_buf[line_len] = '\0';
+        bool had_cr = false;
+        if (line_len > 0 && line_buf[line_len - 1] == '\r') {
+            had_cr = true;
+            line_buf[line_len - 1] = '\0';
+        }
+
+        const char *candidate_prefix = NULL;
+        if (strncmp(line_buf, "a=candidate:", 12) == 0) {
+            candidate_prefix = "a=candidate:";
+        } else if (strncmp(line_buf, "candidate:", 10) == 0) {
+            candidate_prefix = "candidate:";
+        }
+
+        char *use_line = line_buf;
+        char  rebuilt_line[768];
+
+        if (candidate_prefix) {
+            const char *cand = line_buf + strlen(candidate_prefix);
+            while (*cand == ' ') {
+                cand++;
+            }
+            char ip[64] = "";
+            int  port = 0;
+            char type[16] = "";
+            sscanf(cand, "%*s %*d %*s %*d %63s %d typ %15s", ip, &port, type);
+
+            if (strcmp(type, "host") == 0) {
+                if (ip[0] != '\0' && port > 0) {
+                    strncpy(base_ip, ip, sizeof(base_ip) - 1);
+                    base_ip[sizeof(base_ip) - 1] = '\0';
+                    base_port = port;
+                }
+            } else if ((strcmp(type, "srflx") == 0 || strcmp(type, "relay") == 0) && base_ip[0] != '\0' && base_port > 0) {
+                char *raddr_pos = strstr(line_buf, " raddr ");
+                char *rport_pos = raddr_pos ? strstr(raddr_pos, " rport ") : NULL;
+                bool  need_replace = true;
+                if (raddr_pos && rport_pos) {
+                    char cur_addr[64] = "";
+                    int  cur_port = 0;
+                    sscanf(raddr_pos, " raddr %63s rport %d", cur_addr, &cur_port);
+                    if (strcmp(cur_addr, "0.0.0.0") != 0 && cur_port != 0) {
+                        need_replace = false;
+                    }
+                }
+                if (need_replace) {
+                    size_t prefix_len = raddr_pos && rport_pos ? (size_t)(raddr_pos - line_buf) : strlen(line_buf);
+                    const char *suffix_ptr = "";
+                    if (raddr_pos && rport_pos) {
+                        const char *after_port = rport_pos + strlen(" rport ");
+                        while (*after_port && isdigit((unsigned char)*after_port)) {
+                            after_port++;
+                        }
+                        suffix_ptr = after_port;
+                    }
+                    int new_len = snprintf(rebuilt_line, sizeof(rebuilt_line), "%.*s raddr %s rport %d%s",
+                                            (int)prefix_len, line_buf, base_ip, base_port, suffix_ptr);
+                    if (new_len > 0 && (size_t)new_len < sizeof(rebuilt_line)) {
+                        use_line = rebuilt_line;
+                    }
+                }
+            }
+        }
+
+        size_t use_len = strlen(use_line);
+        size_t required = written + use_len + (has_newline ? (had_cr ? 2 : 1) : 0);
+        if (required >= cap) {
+            cap = (cap * 2 > required + 64) ? cap * 2 : required + 64;
+            char *new_dst = realloc(dst, cap + 1);
+            if (new_dst == NULL) {
+                free(dst);
+                if (line_buf != stack_buf) {
+                    free(line_buf);
+                }
+                return NULL;
+            }
+            dst = new_dst;
+        }
+        memcpy(dst + written, use_line, use_len);
+        written += use_len;
+        if (has_newline) {
+            if (had_cr) {
+                dst[written++] = '\r';
+            }
+            dst[written++] = '\n';
+        }
+
+        if (line_buf != stack_buf) {
+            free(line_buf);
+        }
+        ptr = line_end ? line_end + 1 : end;
+    }
+
+    dst[written] = '\0';
+    if (out_len) {
+        *out_len = written;
+    }
+    return dst;
+}
+
 static int pc_on_msg(esp_peer_msg_t *info, void *ctx)
 {
     webrtc_t *rtc = (webrtc_t *)ctx;
-    ESP_LOGI(TAG, "Send client sdp: %s\n", info->data);
-    return esp_peer_signaling_send_msg(rtc->signaling, (esp_peer_signaling_msg_t *)info);
+    size_t sanitized_len = 0;
+    char  *sanitized = clone_and_sanitize_candidate_msg(info, &sanitized_len);
+
+    esp_peer_signaling_msg_t msg = {
+        .type = info->type,
+        .data = sanitized ? (uint8_t *)sanitized : info->data,
+        .size = sanitized ? (int)sanitized_len : info->size,
+    };
+
+    ESP_LOGI(TAG, "Send client sdp: %s\n", (char *)msg.data);
+    int ret = esp_peer_signaling_send_msg(rtc->signaling, &msg);
+    if (sanitized) {
+        free(sanitized);
+    }
+    return ret;
 }
 
 static void pc_task(void *arg)

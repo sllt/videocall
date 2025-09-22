@@ -236,6 +236,9 @@ static lcd_controller_type_t lcd_get_controller(const char* s)
     if (str_same(s, "st7789")) {
         return LCD_CONTROLLER_TYPE_ST7789;
     }
+    if (str_same(s, "jd9165")) {
+        return LCD_CONTROLLER_TYPE_JD9165;
+    }
     return LCD_CONTROLLER_TYPE_NONE;
 }
 

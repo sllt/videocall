@@ -13,17 +13,36 @@
 #include <esp_system.h>
 #include <nvs_flash.h>
 #include <sys/param.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
 #include "argtable3/argtable3.h"
+#include "driver/gpio.h"
 #include "esp_console.h"
 #include "esp_webrtc.h"
+#include "esp_capture.h"
 #include "media_lib_adapter.h"
 #include "media_lib_os.h"
 #include "esp_timer.h"
+#include "esp_check.h"
 #include "webrtc_utils_time.h"
 #include "esp_cpu.h"
 #include "settings.h"
 #include "common.h"
-#include "esp_capture.h"
+#include "test_lcd_render.h"
+#include "direct_lcd_test.h"
+#include "ek79007_test.h"
+#include "multi_gpio_test.h"
+#include "simple_ek79007_test.h"
+#include "lcd_diagnostic.h"
+#include "lcd_reinit.h"
+#include "codec_init.h"
+#include "lvgl_home.h"
+#include "intercom_ui/intercom_ui.h"
+#include "av_render_default.h"
+#include "touch_keys.h"
+#include "message_led.h"
+
 
 static const char *TAG = "Webrtc_Test";
 
@@ -33,6 +52,14 @@ static struct {
 } room_args;
 
 static char room_url[128];
+
+static bool webrtc_utils_is_time_synced(void)
+{
+    time_t now = 0;
+    time(&now);
+    /* treat any timestamp after 2024-01-01 (UTC) as synced */
+    return now > 1704067200;
+}
 
 #define RUN_ASYNC(name, body)           \
     void run_async##name(void *arg)     \
@@ -50,13 +77,16 @@ static int join_room(int argc, char **argv)
         return 1;
     }
     static bool sntp_synced = false;
-    if (sntp_synced == false) {
+    if (!sntp_synced) {
         if (0 == webrtc_utils_time_sync_init()) {
             sntp_synced = true;
         }
     }
+    if (!webrtc_utils_is_time_synced()) {
+        ESP_LOGW(TAG, "Time not synchronized yet, but proceeding with room join");
+    }
     const char *room_id = room_args.room_id->sval[0];
-    snprintf(room_url, sizeof(room_url), "https://webrtc.espressif.com/join/%s", room_id);
+    snprintf(room_url, sizeof(room_url), "https://webrtc.uu-shequ.com/join/%s", room_id);
     ESP_LOGI(TAG, "Start to join in room %s", room_id);
     start_webrtc(room_url);
     return 0;
@@ -111,6 +141,121 @@ static int measure_cli(int argc, char **argv)
     media_lib_thread_sleep(1500);
     measure_enable(false);
     return 0;
+}
+
+static int lcd_test_cli(int argc, char **argv)
+{
+    ESP_LOGI(TAG, "启动LCD渲染测试...");
+    start_lcd_render_test();
+    return 0;
+}
+
+static int lcd_direct_test_cli(int argc, char **argv)
+{
+    ESP_LOGI(TAG, "启动直接LCD硬件测试...");
+    start_direct_lcd_test();
+    return 0;
+}
+
+static int lcd_simple_direct_test_cli(int argc, char **argv)
+{
+    ESP_LOGI(TAG, "启动简单直接LCD测试...");
+    // 声明外部函数
+    extern void start_simple_direct_lcd_test(void);
+    start_simple_direct_lcd_test();
+    return 0;
+}
+
+static int backlight_test_cli(int argc, char **argv)
+{
+    ESP_LOGI(TAG, "启动背光控制测试...");
+    extern void start_backlight_test(void);
+    start_backlight_test();
+    return 0;
+}
+
+static int backlight_manual_cli(int argc, char **argv)
+{
+    if (argc < 3) {
+        ESP_LOGI(TAG, "用法: backlight <gpio> <level>");
+        ESP_LOGI(TAG, "例如: backlight 45 1");
+        return 0;
+    }
+
+    int pin = atoi(argv[1]);
+    int level = atoi(argv[2]);
+
+    extern void manual_backlight_test(int pin, int level);
+    manual_backlight_test(pin, level);
+    return 0;
+}
+
+static int ek79007_test_cli(int argc, char **argv)
+{
+    ESP_LOGI(TAG, "启动EK79007面板测试...");
+    start_ek79007_test();
+    return 0;
+}
+
+static int multi_gpio_test_cli(int argc, char **argv)
+{
+    ESP_LOGI(TAG, "启动多GPIO背光测试...");
+    start_multi_gpio_test();
+    return 0;
+}
+
+static int simple_ek79007_test_cli(int argc, char **argv)
+{
+    ESP_LOGI(TAG, "启动简化EK79007测试...");
+    start_simple_ek79007_test();
+    return 0;
+}
+
+static int lcd_diagnostic_cli(int argc, char **argv)
+{
+    ESP_LOGI(TAG, "启动LCD详细诊断...");
+    start_lcd_diagnostic();
+    return 0;
+}
+
+static int lcd_reinit_cli(int argc, char **argv)
+{
+    ESP_LOGI(TAG, "启动LCD重新初始化...");
+    start_lcd_reinit();
+    return 0;
+}
+
+/* ui_manager UI test removed; LVGL home page is used instead */
+
+// 音量控制命令实现
+static int volume_up_cli(int argc, char **argv)
+{
+    printf("Increasing audio volume...\n");
+    int ret = audio_volume_up();
+    if (ret == 0) {
+        printf("Volume increased successfully\n");
+    } else {
+        printf("Failed to increase volume\n");
+    }
+    return ret;
+}
+
+static int volume_down_cli(int argc, char **argv)
+{
+    printf("Decreasing audio volume...\n");
+    int ret = audio_volume_down();
+    if (ret == 0) {
+        printf("Volume decreased successfully\n");
+    } else {
+        printf("Failed to decrease volume\n");
+    }
+    return ret;
+}
+
+static int volume_status_cli(int argc, char **argv)
+{
+    printf("Getting current audio volume...\n");
+    return audio_get_volume();
 }
 
 static int init_console()
@@ -177,6 +322,71 @@ static int init_console()
             .help = "Click button\r\n",
             .func = button_cli,
         },
+        {
+            .command = "lcd_test",
+            .help = "Test LCD render directly\r\n",
+            .func = lcd_test_cli,
+        },
+        {
+            .command = "lcd_direct",
+            .help = "Test LCD hardware directly\r\n",
+            .func = lcd_direct_test_cli,
+        },
+        {
+            .command = "lcd_simple",
+            .help = "Simple direct LCD test\r\n",
+            .func = lcd_simple_direct_test_cli,
+        },
+        {
+            .command = "backlight_test",
+            .help = "Test LCD backlight control\r\n",
+            .func = backlight_test_cli,
+        },
+        {
+            .command = "backlight",
+            .help = "Manual backlight control: backlight <gpio> <level>\r\n",
+            .func = backlight_manual_cli,
+        },
+        {
+            .command = "ek79007_test",
+            .help = "Test EK79007 panel directly\r\n",
+            .func = ek79007_test_cli,
+        },
+        {
+            .command = "multi_gpio_test",
+            .help = "Test multiple GPIO pins for backlight\r\n",
+            .func = multi_gpio_test_cli,
+        },
+        {
+            .command = "simple_ek79007",
+            .help = "Simple EK79007 test with correct GPIO\r\n",
+            .func = simple_ek79007_test_cli,
+        },
+        {
+            .command = "lcd_diagnostic",
+            .help = "Detailed LCD diagnostic\r\n",
+            .func = lcd_diagnostic_cli,
+        },
+        {
+            .command = "lcd_reinit",
+            .help = "Reinitialize LCD with correct GPIO\r\n",
+            .func = lcd_reinit_cli,
+        },
+        {
+            .command = "vol_up",
+            .help = "Increase audio volume\r\n",
+            .func = volume_up_cli,
+        },
+        {
+            .command = "vol_down",
+            .help = "Decrease audio volume\r\n",
+            .func = volume_down_cli,
+        },
+        {
+            .command = "vol_status",
+            .help = "Show current audio volume\r\n",
+            .func = volume_status_cli,
+        },
     };
     for (int i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));
@@ -187,16 +397,14 @@ static int init_console()
 
 static void thread_scheduler(const char *thread_name, media_lib_thread_cfg_t *schedule_cfg)
 {
-    if (strcmp(thread_name, "venc_0") == 0) {
-        // For H264 may need huge stack if use hardware encoder can set it to small value
-        schedule_cfg->priority = 10;
+    if (strcmp(thread_name, "venc") == 0 || strcmp(thread_name, "venc_0") == 0) {
 #if CONFIG_IDF_TARGET_ESP32S3
         schedule_cfg->stack_size = 20 * 1024;
 #endif
+        schedule_cfg->priority = 10;
     }
 #ifdef WEBRTC_SUPPORT_OPUS
-    else if (strcmp(thread_name, "aenc_0") == 0) {
-        // For OPUS encoder it need huge stack, when use G711 can set it to small value
+    else if (strcmp(thread_name, "aenc") == 0 || strcmp(thread_name, "aenc_0") == 0) {
         schedule_cfg->stack_size = 40 * 1024;
         schedule_cfg->priority = 10;
         schedule_cfg->core_id = 1;
@@ -236,6 +444,100 @@ static int network_event_handler(bool connected)
     return 0;
 }
 
+static esp_timer_handle_t s_beeper_timer = NULL;
+
+static void beeper_stop_cb(void *arg)
+{
+    (void)arg;
+    gpio_set_level(BEEPER_GPIO, 1);
+}
+
+static esp_err_t beeper_init(void)
+{
+    gpio_config_t cfg = {
+        .pin_bit_mask = 1ULL << BEEPER_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&cfg), TAG, "Failed to config beeper GPIO");
+    gpio_set_level(BEEPER_GPIO, 1);
+
+    if (s_beeper_timer == NULL) {
+        const esp_timer_create_args_t args = {
+            .callback = beeper_stop_cb,
+            .name = "beeper",
+        };
+        ESP_RETURN_ON_ERROR(esp_timer_create(&args, &s_beeper_timer), TAG, "Failed to create beeper timer");
+    }
+    return ESP_OK;
+}
+
+static void beeper_pulse(uint32_t duration_ms)
+{
+    if (!s_beeper_timer) {
+        return;
+    }
+    gpio_set_level(BEEPER_GPIO, 0);
+    esp_timer_stop(s_beeper_timer);
+    esp_timer_start_once(s_beeper_timer, duration_ms * 1000);
+}
+
+static void touch_keys_on_event(uint8_t code)
+{
+    if (code == TOUCH_KEY_CODE_NONE) {
+        ESP_LOGI(TAG, "Touch key released");
+        return;
+    }
+
+    ESP_LOGI(TAG, "Touch key code: 0x%02X", code);
+    beeper_pulse(80);
+    video_call_state_t call_state = video_call_get_state();
+    switch (code) {
+        case 0x00:
+            ESP_LOGI(TAG, "Message view key pressed (reserved)");
+            break;
+        case 0x01:
+        {
+            int vol = audio_volume_cycle();
+            if (vol >= 0) {
+                intercom_ui_show_volume(vol);
+            }
+            break;
+        }
+        case 0x02:
+            ESP_LOGI(TAG, "Visitor snapshot key pressed (reserved)");
+            break;
+        case 0x03:
+            if (call_state == VIDEO_CALL_STATE_CONNECTED) {
+                intercom_ui_handle_open_door();
+            } else {
+                ESP_LOGW(TAG, "Open door ignored: no active call");
+            }
+            break;
+        case 0x04:
+            if (call_state == VIDEO_CALL_STATE_CONNECTED) {
+                intercom_ui_handle_hangup();
+            } else if (call_state >= VIDEO_CALL_STATE_RINGING) {
+                intercom_ui_handle_answer();
+            } else {
+                ESP_LOGW(TAG, "Answer ignored: no incoming call");
+            }
+            break;
+        case 0x0C:
+            if (call_state >= VIDEO_CALL_STATE_RINGING) {
+                intercom_ui_handle_hangup();
+            } else {
+                ESP_LOGW(TAG, "Hangup ignored: no call in progress");
+            }
+            break;
+        default:
+            ESP_LOGW(TAG, "Unhandled touch key code 0x%02X", code);
+            break;
+    }
+}
+
 void app_main(void)
 {
     esp_log_level_set("*", ESP_LOG_INFO);
@@ -243,7 +545,32 @@ void app_main(void)
     esp_capture_set_thread_scheduler(capture_scheduler);
     media_lib_thread_set_schedule_cb(thread_scheduler);
     init_board();
+
+    // 先初始化 LVGL，避免后续渲染回调冲突
+    extern esp_err_t lvgl_home_init(void);
+    esp_err_t ret = lvgl_home_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "LVGL 首页初始化失败: %s", esp_err_to_name(ret));
+    }
+
+    intercom_ui_callbacks_t ui_cbs = {
+        .answer = webrtc_ui_answer,
+        .hangup = webrtc_ui_hangup,
+        .open_door = webrtc_ui_open_door,
+    };
+    ESP_ERROR_CHECK(intercom_ui_init(&ui_cbs, NULL));
+
+    ESP_ERROR_CHECK(beeper_init());
+    ESP_ERROR_CHECK(touch_keys_init(touch_keys_on_event));
+    ESP_ERROR_CHECK(message_led_init());
+    message_led_set_blue();
+
+    // 再建立媒体系统（包含 av_render 的 LCD 渲染）
     media_sys_buildup();
+
+    av_render_lvgl_set_parent(intercom_ui_get_video_layer());
+    intercom_ui_set_video_active(false);
+
     init_console();
     network_init(WIFI_SSID, WIFI_PASSWORD, network_event_handler);
     while (1) {

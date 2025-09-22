@@ -74,9 +74,28 @@ lcd: {
     dsi_hsync: 1344,  dsi_vsync: 635,
     dsi_hbp: 160, dsi_hfp: 160,
     dsi_vbp: 23, dsi_vfp: 12,
-    rst: -1,
+    rst: 27, ctrl: 26,
     width: 1024, height: 600,
 }
+
+Board: ESP32_P4_DEV_V14_JD9165
+i2c: {sda: 7, scl: 8}
+i2s: {mclk: 13, bclk: 12, ws: 10, dout: 9, din: 11}
+in_out: {codec: ES8311, pa: 53, use_mclk: 1, pa_gain:6}
+sdcard: {clk: 43, cmd: 44, d0: 39, d1: 40, d2: 41, d3: 42}
+camera: {type: mipi}
+lcd: {
+    bus: mipi, controller: jd9165,
+    ldo_chan: 3, ldo_voltage: 2500,
+    lane_num: 2, lane_bitrate: 614,
+    dpi_clk: 51, bit_depth: 16, fb_num: 2,
+    dsi_hsync: 24,  dsi_vsync: 2,
+    dsi_hbp: 136, dsi_hfp: 160,
+    dsi_vbp: 21,  dsi_vfp: 12,
+    rst: 27, ctrl: 26,
+    width: 1024, height: 600,
+}
+
 
 Board: ESP32S3_EYE
 i2c: {sda: 4, scl: 5}

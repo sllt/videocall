@@ -16,7 +16,25 @@ extern "C" {
 /**
  * @brief  Board name setting refer to `codec_board` README.md for more details
  */
-#define TEST_BOARD_NAME "ESP32_P4_DEV_V14"
+#define TEST_BOARD_NAME "ESP32_P4_DEV_V14_JD9165"
+
+/**
+ * @brief Touch key GPIO definitions (FTC334B outputs, low level active)
+ */
+#define TOUCH_KEY_GPIO_D0 47
+#define TOUCH_KEY_GPIO_D1 46
+#define TOUCH_KEY_GPIO_D2 45
+#define TOUCH_KEY_GPIO_D3 44
+
+/**
+ * @brief Buzzer GPIO (active high)
+ */
+#define BEEPER_GPIO 43
+
+/**
+ * @brief Message indicator LED GPIO
+ */
+#define MESSAGE_LED_GPIO 48
 
 /**
  * @brief  Video resolution settings
@@ -28,12 +46,13 @@ extern "C" {
 /**
  * @brief  Set for wifi ssid
  */
-#define WIFI_SSID     "XXXX"
+#define WIFI_SSID     "YR-CPE-2.4G-79E6"
+// #define WIFI_SSID     "Parrot"
 
 /**
  * @brief  Set for wifi password
  */
-#define WIFI_PASSWORD "XXXX"
+#define WIFI_PASSWORD "12345678"
 
 /**
  * @brief  Whether enable data channel

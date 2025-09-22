@@ -34,6 +34,8 @@
 extern "C" {
 #endif
 
+struct _lv_obj_t;
+
 /**
  * @brief  Audio render reference callback
  */
@@ -80,6 +82,27 @@ audio_render_handle_t av_render_alloc_i2s_render(i2s_render_cfg_t *cfg);
  *       - Others  video render instance
  */
 video_render_handle_t av_render_alloc_lcd_render(lcd_render_cfg_t *cfg);
+
+/**
+ * @brief  Allocate LVGL-based video render
+ *
+ * The LVGL render feeds decoded RGB565 frames into an LVGL image for display,
+ * avoiding direct esp_lcd drawing conflicts. LVGL must be initialized and a
+ * display driver registered before using this render.
+ *
+ * @return
+ *       - NULL    No memory for LVGL render instance
+ *       - Others  video render instance
+ */
+video_render_handle_t av_render_alloc_lvgl_render(void);
+
+/**
+ * @brief Bind LVGL render output to a specific parent object.
+ *
+ * Call after the UI is created so decoded frames attach to the desired
+ * container (for example, an overlay layer on the call screen).
+ */
+void av_render_lvgl_set_parent(struct _lv_obj_t *parent);
 
 #ifdef __cplusplus
 }

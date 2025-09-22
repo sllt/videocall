@@ -40,6 +40,7 @@ typedef struct {
     uint8_t                     *frame_data;
     int                          frame_data_size;
     uint32_t                     out_size;
+    esp_video_codec_resolution_t padded_res;
     bool                         header_parsed;
     vdec_frame_cb                frame_cb;
     void                        *ctx;
@@ -120,7 +121,21 @@ static int do_decode(vdec_t *vdec, av_render_video_data_t *data, av_render_video
         vdec->frame_info.width = frame_info.res.width;
         vdec->frame_info.height = frame_info.res.height;
         ESP_LOGI(TAG, "Video resolution %dx%d fmt:%d", (int)frame_info.res.width, (int)frame_info.res.height, vdec->dec_out_fmt);
-        vdec->out_size = esp_video_codec_get_image_size(vdec->dec_out_fmt, &frame_info.res);
+        vdec->padded_res = frame_info.res;
+        // Decoder aligns stride to 16 bytes, so make sure allocated buffers follow that rule
+        const uint32_t align = 16;
+        if (vdec->padded_res.width) {
+            vdec->padded_res.width = (vdec->padded_res.width + (align - 1)) & ~(align - 1);
+        }
+        if (vdec->padded_res.height) {
+            vdec->padded_res.height = (vdec->padded_res.height + (align - 1)) & ~(align - 1);
+        }
+        uint32_t padded_size = esp_video_codec_get_image_size(vdec->dec_out_fmt, &vdec->padded_res);
+        if (padded_size == 0) {
+            ESP_LOGE(TAG, "Invalid padded output size %dx%d", (int)vdec->padded_res.width, (int)vdec->padded_res.height);
+            return ESP_MEDIA_ERR_NOT_SUPPORT;
+        }
+        vdec->out_size = padded_size;
         if ((vdec->frame_data == NULL && vdec->fb_cb.fb_fetch == NULL) || vdec->need_clr_convert) {
             // TODO this middle buffer not needed if can get decoder output frame directly
             vdec->out_data = esp_video_codec_align_alloc(vdec->out_frame_align, vdec->out_size, &vdec->out_size);
@@ -178,7 +193,7 @@ static int do_decode(vdec_t *vdec, av_render_video_data_t *data, av_render_video
     if (vdec->need_clr_convert == false) {
         out_frame->pts = data->pts;
         out_frame->data = decoded_frame.data;
-        out_frame->size = vdec->out_size;
+        out_frame->size = decoded_frame.decoded_size ? decoded_frame.decoded_size : vdec->out_size;
         return ESP_MEDIA_ERR_OK;
     }
 
