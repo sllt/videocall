@@ -42,6 +42,7 @@
 #include "av_render_default.h"
 #include "touch_keys.h"
 #include "message_led.h"
+#include "intercom_ui/ui/ui_clock_logic.h"
 
 
 static const char *TAG = "Webrtc_Test";
@@ -438,8 +439,25 @@ static void capture_scheduler(const char *name, esp_capture_thread_schedule_cfg_
 
 static int network_event_handler(bool connected)
 {
-    if (connected == false) {
+    if (!connected) {
         stop_webrtc();
+        return 0;
+    }
+
+    static bool sntp_started = false;
+    if (!sntp_started) {
+        if (webrtc_utils_time_sync_init() == ESP_OK) {
+            sntp_started = true;
+            webrtc_utils_wait_for_time_sync(10000);
+        } else {
+            ESP_LOGW(TAG, "Failed to init SNTP time sync");
+        }
+    }
+
+    static bool tz_set = false;
+    if (!tz_set) {
+        ui_clock_set_timezone("CST-8");
+        tz_set = true;
     }
     return 0;
 }
