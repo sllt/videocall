@@ -7,4 +7,19 @@ config NETWORK_USE_ETHERNET
    help
       Enable this option to use Ethernet
 
+config NETWORK_USE_MODEM
+   bool "Enable USB 4G modem support"
+   default y
+   depends on IDF_TARGET_ESP32P4
+   help
+      Enable integration with iot_usbh_modem to dial PPP over the 4G module.
+
+config NETWORK_PREFERRED_MODEM
+   bool "Prefer USB 4G modem as default network"
+   default y
+   depends on NETWORK_USE_MODEM
+   help
+      When enabled, the application will treat the USB 4G PPP link as the primary
+      uplink and only fall back to Wi-Fi when PPP is unavailable.
+
 endmenu

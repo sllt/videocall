@@ -48,6 +48,10 @@
 #include "nvs.h"
 #include "iot_client.h"
 #include "physical_buttons.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "freertos/timers.h"
 
 
 static const char *TAG = "Webrtc_Test";
@@ -60,8 +64,103 @@ static bool s_sound_loaded = false;
 static uint32_t s_diag_press_count = 0;
 static int64_t s_diag_last_press_time = 0;
 
+#define BACKLIGHT_IDLE_TIMEOUT_MS 0
+
 #define DIAG_TRIGGER_COUNT 5
 #define DIAG_TRIGGER_TIMEOUT_MS 2000
+
+static TimerHandle_t s_backlight_timer = NULL;
+static uint8_t s_user_brightness = 100;
+static bool s_backlight_dim_paused = false;
+static bool s_backlight_dimmed = false;
+
+static void backlight_timer_cb(TimerHandle_t timer)
+{
+    if (BACKLIGHT_IDLE_TIMEOUT_MS == 0) {
+        return;
+    }
+    (void)timer;
+    if (s_backlight_dim_paused) {
+        return;
+    }
+    ESP_LOGI(TAG, "Backlight idle timeout, turning off");
+    s_backlight_dimmed = true;
+    if (screen_brightness_set(0) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to turn off backlight");
+    }
+}
+
+static void backlight_schedule_dim(void)
+{
+    if (BACKLIGHT_IDLE_TIMEOUT_MS == 0 || !s_backlight_timer || s_backlight_dim_paused) {
+        return;
+    }
+    xTimerReset(s_backlight_timer, 0);
+}
+
+static esp_err_t backlight_set_level(uint8_t percent, bool store_user_level)
+{
+    esp_err_t err = screen_brightness_set(percent);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to set brightness: %s", esp_err_to_name(err));
+        return err;
+    }
+    if (store_user_level) {
+        if (percent == 0 && BACKLIGHT_IDLE_TIMEOUT_MS == 0) {
+            percent = 100;
+            screen_brightness_set(percent);
+        }
+        s_user_brightness = percent;
+    }
+    if (percent > 0 && BACKLIGHT_IDLE_TIMEOUT_MS > 0) {
+        s_backlight_dimmed = false;
+        backlight_schedule_dim();
+    } else if (percent == 0 && BACKLIGHT_IDLE_TIMEOUT_MS > 0) {
+        s_backlight_dimmed = !store_user_level;
+        if (s_backlight_timer) {
+            xTimerStop(s_backlight_timer, 0);
+        }
+    }
+    return err;
+}
+
+static void backlight_on_activity_internal(void)
+{
+    if (s_backlight_dimmed && s_user_brightness > 0) {
+        ESP_LOGI(TAG, "Restoring backlight to %u%%", s_user_brightness);
+        if (screen_brightness_set(s_user_brightness) != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to restore backlight");
+            return;
+        }
+        s_backlight_dimmed = false;
+    }
+    backlight_schedule_dim();
+}
+
+void app_backlight_user_activity(void)
+{
+    backlight_on_activity_internal();
+}
+
+static void backlight_pause_dim(bool pause)
+{
+    if (pause == s_backlight_dim_paused) {
+        return;
+    }
+    s_backlight_dim_paused = pause;
+    if (pause) {
+        if (s_backlight_timer) {
+            xTimerStop(s_backlight_timer, 0);
+        }
+    } else {
+        backlight_on_activity_internal();
+    }
+}
+
+void app_backlight_pause_dim(bool pause)
+{
+    backlight_pause_dim(pause);
+}
 
 static struct {
     struct arg_str *room_id;
@@ -291,6 +390,7 @@ static int brightness_cli(int argc, char **argv)
 {
     if (argc < 2) {
         ESP_LOGI(TAG, "当前屏幕亮度: %u%%", (unsigned)screen_brightness_get());
+        app_backlight_user_activity();
         return 0;
     }
     char *end = NULL;
@@ -299,9 +399,7 @@ static int brightness_cli(int argc, char **argv)
         ESP_LOGW(TAG, "用法: brightness [0-100]");
         return -1;
     }
-    esp_err_t err = screen_brightness_set((uint8_t)value);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "设置亮度失败: %s", esp_err_to_name(err));
+    if (backlight_set_level((uint8_t)value, true) != ESP_OK) {
         return -1;
     }
     ESP_LOGI(TAG, "屏幕亮度已设置为 %ld%%", value);
@@ -566,11 +664,19 @@ static void capture_scheduler(const char *name, esp_capture_thread_schedule_cfg_
 
 static int network_event_handler(bool connected)
 {
+    ESP_LOGI(TAG, "Network event: %s", connected ? "connected" : "disconnected");
     if (!connected) {
         stop_webrtc();
         iot_client_stop();
         return 0;
     }
+    if (BACKLIGHT_IDLE_TIMEOUT_MS == 0) {
+        if (s_user_brightness == 0) {
+            s_user_brightness = 100;
+            screen_brightness_set(s_user_brightness);
+        }
+    }
+    app_backlight_user_activity();
 
     static bool sntp_started = false;
     if (!sntp_started) {
@@ -651,6 +757,7 @@ static void beeper_pulse(uint32_t duration_ms)
 
 static void handle_snapshot_secret(void)
 {
+    app_backlight_user_activity();
     int64_t now = esp_timer_get_time();
     if (lvgl_home_diag_visible()) {
         lvgl_home_toggle_diag_panel();
@@ -680,6 +787,7 @@ static void touch_keys_on_event(uint8_t code)
     }
 
     ESP_LOGI(TAG, "Touch key code: 0x%02X", code);
+    app_backlight_user_activity();
     beeper_pulse(80);
     video_call_state_t call_state = video_call_get_state();
     switch (code) {
@@ -775,6 +883,14 @@ void app_main(void)
     // 再建立媒体系统（包含 av_render 的 LCD 渲染）
     media_sys_buildup();
     ESP_ERROR_CHECK(screen_brightness_init());
+    s_user_brightness = screen_brightness_get();
+    if (BACKLIGHT_IDLE_TIMEOUT_MS > 0 && !s_backlight_timer) {
+        s_backlight_timer = xTimerCreate("bl_idle", pdMS_TO_TICKS(BACKLIGHT_IDLE_TIMEOUT_MS), pdFALSE, NULL, backlight_timer_cb);
+        if (!s_backlight_timer) {
+            ESP_LOGE(TAG, "Failed to create backlight timer");
+        }
+    }
+    app_backlight_user_activity();
 
     av_render_lvgl_set_parent(intercom_ui_get_video_layer());
     intercom_ui_set_video_active(false);

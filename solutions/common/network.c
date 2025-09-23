@@ -7,31 +7,42 @@
    CONDITIONS OF ANY KIND, either express or implied.
 */
 
-#include <esp_event.h>
-#include <esp_log.h>
-#include <esp_system.h>
 #include <string.h>
 #include <stdint.h>
-#include <nvs_flash.h>
 #include <sys/param.h>
-#include "esp_netif.h"
-#include "esp_event.h"
-#include "network.h"
 
-#ifdef CONFIG_NETWORK_USE_ETHERNET
-#include "esp_eth.h"
-#include "ethernet_init.h"
-#else
-#include <esp_wifi.h>
-#endif
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_system.h"
+#include "nvs_flash.h"
+
+#include "network.h"
 
 #define TAG "NETWORK"
 
-static bool               network_connected = false;
-static network_connect_cb connect_cb;
+static network_backend_t preferred_backend =
+#if CONFIG_NETWORK_USE_ETHERNET
+    NETWORK_BACKEND_ETHERNET;
+#elif CONFIG_NETWORK_PREFERRED_MODEM
+    NETWORK_BACKEND_MODEM;
+#else
+    NETWORK_BACKEND_WIFI;
+#endif
 
-static void network_set_connected(bool connected)
+static network_backend_t active_backend = NETWORK_BACKEND_NONE;
+static bool network_connected = false;
+static network_connect_cb connect_cb = NULL;
+
+#ifdef CONFIG_NETWORK_USE_ETHERNET
+
+#include "esp_eth.h"
+#include "ethernet_init.h"
+
+static void set_connection_state(bool connected)
 {
+    active_backend = connected ? NETWORK_BACKEND_ETHERNET : NETWORK_BACKEND_NONE;
     if (network_connected != connected) {
         network_connected = connected;
         if (connect_cb) {
@@ -40,229 +51,10 @@ static void network_set_connected(bool connected)
     }
 }
 
-bool network_is_connected(void)
-{
-    return network_connected;
-}
-
-#ifndef CONFIG_NETWORK_USE_ETHERNET
-
-static wifi_config_t wifi_config;
-
-#define PART_NAME      "wifi-set"
-#define WIFI_SSID_KEY  "ssid"
-#define WIFI_PSW_KEY   "psw"
-#define WIFI_AUTO_KEY  "auto"
-
-static bool s_auto_connect = true;
-static bool s_connect_requested = true;
-
-static bool load_from_nvs(void)
-{
-    nvs_handle_t wifi_nvs = 0;
-    bool load_ok = false;
-    do {
-        esp_err_t ret = nvs_open(PART_NAME, NVS_READWRITE, &wifi_nvs);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Fail to open nvs ret %d", ret);
-            break;
-        }
-        uint8_t auto_flag = 0;
-        ret = nvs_get_u8(wifi_nvs, WIFI_AUTO_KEY, &auto_flag);
-        if (ret == ESP_OK) {
-            s_auto_connect = auto_flag != 0;
-        }
-        size_t size = sizeof(wifi_config.sta.ssid);
-        ret = nvs_get_str(wifi_nvs, WIFI_SSID_KEY, (char*)(wifi_config.sta.ssid), &size);
-        if (ret != ESP_OK) {
-            break;
-        }
-        wifi_config.sta.ssid[size] = '\0';
-        size = sizeof(wifi_config.sta.password);
-        ret = nvs_get_str(wifi_nvs, WIFI_PSW_KEY, (char*)(wifi_config.sta.password), &size);
-        if (ret != ESP_OK) {
-            break;
-        }
-        wifi_config.sta.password[size] = '\0';
-        load_ok = true;
-    } while (0);
-    if (wifi_nvs) {
-        nvs_close(wifi_nvs);
-    }
-    return load_ok;
-}
-
-static void store_to_nvs(void)
-{
-    nvs_handle_t wifi_nvs = 0;
-    do {
-        esp_err_t ret = nvs_open(PART_NAME, NVS_READWRITE, &wifi_nvs);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Fail to open nvs ret %d", ret);
-            break;
-        }
-        ret = nvs_set_str(wifi_nvs, WIFI_SSID_KEY, (char*)(wifi_config.sta.ssid));
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Fail to store ssid ret %d", ret);
-            break;
-        }
-        ret = nvs_set_str(wifi_nvs, WIFI_PSW_KEY, (char*)(wifi_config.sta.password));
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Fail to store password ret %d", ret);
-            break;
-        }
-        ret = nvs_set_u8(wifi_nvs, WIFI_AUTO_KEY, s_auto_connect ? 1 : 0);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Fail to store auto flag ret %d", ret);
-            break;
-        }
-        ret = nvs_commit(wifi_nvs);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Fail to commit wifi settings ret %d", ret);
-        }
-    } while (0);
-    if (wifi_nvs) {
-        nvs_close(wifi_nvs);
-    }
-}
-
-static void event_handler(void *arg, esp_event_base_t event_base,
-                          int32_t event_id, void *event_data)
-{
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        if (s_connect_requested) {
-            esp_wifi_connect();
-        } else {
-            ESP_LOGI(TAG, "Wi-Fi started, auto-connect disabled");
-        }
-    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        network_set_connected(false);
-        if (s_connect_requested) {
-            esp_wifi_connect();
-            ESP_LOGI(TAG, "retry to connect to the AP");
-        }
-    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-        ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
-        network_set_connected(true);
-        store_to_nvs();
-    }
-}
-
-int network_init(const char *ssid, const char *password, network_connect_cb cb)
-{
-    ESP_ERROR_CHECK(nvs_flash_init());
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    esp_event_handler_instance_t instance_any_id;
-    esp_event_handler_instance_t instance_got_ip;
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
-                                                        ESP_EVENT_ANY_ID,
-                                                        &event_handler,
-                                                        NULL,
-                                                        &instance_any_id));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
-                                                        IP_EVENT_STA_GOT_IP,
-                                                        &event_handler,
-                                                        NULL,
-                                                        &instance_got_ip));
-    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-    if (load_from_nvs()) {
-        ESP_LOGI(TAG, "Force to use wifi config from nvs");
-    } else {
-        if (ssid) {
-            memcpy(wifi_config.sta.ssid, ssid, strlen(ssid) + 1);
-        }
-        if (password) {
-            memcpy(wifi_config.sta.password, password, strlen(password) + 1);
-        }
-    }
-    s_connect_requested = s_auto_connect;
-    ESP_LOGI(TAG, "Wi-Fi auto-connect %s", s_auto_connect ? "enabled" : "disabled");
-    connect_cb = cb;
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-    esp_wifi_set_ps(WIFI_PS_NONE);
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_LOGI(TAG, "wifi_init_sta finished.");
-    return 0;
-}
-
-int network_get_mac(uint8_t mac[6])
-{
-    esp_wifi_get_mac(WIFI_IF_STA, mac);
-    return 0;
-}
-
-int network_connect_wifi(const char *ssid, const char *password)
-{
-    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-    if (ssid) {
-        memcpy(wifi_config.sta.ssid, ssid, strlen(ssid) + 1);
-    }
-    if (password) {
-        memcpy(wifi_config.sta.password, password, strlen(password) + 1);
-    }
-    s_connect_requested = true;
-    network_connected = false;
-    esp_wifi_disconnect();
-    esp_wifi_stop();
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    return 0;
-}
-
-int network_set_auto_connect(bool enable)
-{
-    if (s_auto_connect == enable) {
-        return 0;
-    }
-    s_auto_connect = enable;
-    esp_err_t ret = ESP_OK;
-    nvs_handle_t wifi_nvs = 0;
-    do {
-        ret = nvs_open(PART_NAME, NVS_READWRITE, &wifi_nvs);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Fail to open nvs ret %d", ret);
-            break;
-        }
-        ret = nvs_set_u8(wifi_nvs, WIFI_AUTO_KEY, enable ? 1 : 0);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Fail to store auto flag ret %d", ret);
-            break;
-        }
-        ret = nvs_commit(wifi_nvs);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Fail to commit auto flag ret %d", ret);
-        }
-    } while (0);
-    if (wifi_nvs) {
-        nvs_close(wifi_nvs);
-    }
-    if (ret != ESP_OK) {
-        return -1;
-    }
-    ESP_LOGI(TAG, "Wi-Fi auto-connect %s", enable ? "enabled" : "disabled");
-    return 0;
-}
-
-bool network_get_auto_connect(void)
-{
-    return s_auto_connect;
-}
-
-#else
-static esp_eth_handle_t *eth_handles = NULL;
 static void eth_event_handler(void *arg, esp_event_base_t event_base,
                               int32_t event_id, void *event_data)
 {
     uint8_t mac_addr[6] = { 0 };
-    /* we can get the ethernet driver handle from event data */
     esp_eth_handle_t eth_handle = *(esp_eth_handle_t *)event_data;
 
     switch (event_id) {
@@ -274,20 +66,20 @@ static void eth_event_handler(void *arg, esp_event_base_t event_base,
             break;
         case ETHERNET_EVENT_DISCONNECTED:
             ESP_LOGI(TAG, "Ethernet Link Down");
-            network_set_connected(false);
+            set_connection_state(false);
             break;
         case ETHERNET_EVENT_START:
             ESP_LOGI(TAG, "Ethernet Started");
             break;
         case ETHERNET_EVENT_STOP:
             ESP_LOGI(TAG, "Ethernet Stopped");
+            set_connection_state(false);
             break;
         default:
             break;
     }
 }
 
-/** Event handler for IP_EVENT_ETH_GOT_IP */
 static void got_ip_event_handler(void *arg, esp_event_base_t event_base,
                                  int32_t event_id, void *event_data)
 {
@@ -300,76 +92,51 @@ static void got_ip_event_handler(void *arg, esp_event_base_t event_base,
     ESP_LOGI(TAG, "ETHMASK:" IPSTR, IP2STR(&ip_info->netmask));
     ESP_LOGI(TAG, "ETHGW:" IPSTR, IP2STR(&ip_info->gw));
     ESP_LOGI(TAG, "~~~~~~~~~~~");
-    network_set_connected(true);
+    set_connection_state(true);
 }
 
 int network_init(const char *ssid, const char *password, network_connect_cb cb)
 {
-    // Initialize Ethernet driver
+    (void)ssid;
+    (void)password;
+    esp_eth_handle_t *eth_handles = NULL;
     uint8_t eth_port_cnt = 0;
     ESP_ERROR_CHECK(example_eth_init(&eth_handles, &eth_port_cnt));
 
-    // Initialize TCP/IP network interface aka the esp-netif (should be called only once in application)
     ESP_ERROR_CHECK(esp_netif_init());
-    // Create default event loop that running in background
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    // Create instance(s) of esp-netif for Ethernet(s)
     if (eth_port_cnt == 1) {
-        // Use ESP_NETIF_DEFAULT_ETH when just one Ethernet interface is used and you don't need to modify
-        // default esp-netif configuration parameters.
         esp_netif_config_t cfg = ESP_NETIF_DEFAULT_ETH();
         esp_netif_t *eth_netif = esp_netif_new(&cfg);
-        // Attach Ethernet driver to TCP/IP stack
         ESP_ERROR_CHECK(esp_netif_attach(eth_netif, esp_eth_new_netif_glue(eth_handles[0])));
-    } else {
-        // Use ESP_NETIF_INHERENT_DEFAULT_ETH when multiple Ethernet interfaces are used and so you need to modify
-        // esp-netif configuration parameters for each interface (name, priority, etc.).
-        esp_netif_inherent_config_t esp_netif_config = ESP_NETIF_INHERENT_DEFAULT_ETH();
-        esp_netif_config_t cfg_spi = {
-            .base = &esp_netif_config,
-            .stack = ESP_NETIF_NETSTACK_DEFAULT_ETH
-        };
-        char if_key_str[10];
-        char if_desc_str[10];
-        char num_str[3];
-        for (int i = 0; i < eth_port_cnt; i++) {
-            itoa(i, num_str, 10);
-            strcat(strcpy(if_key_str, "ETH_"), num_str);
-            strcat(strcpy(if_desc_str, "eth"), num_str);
-            esp_netif_config.if_key = if_key_str;
-            esp_netif_config.if_desc = if_desc_str;
-            esp_netif_config.route_prio -= i * 5;
-            esp_netif_t *eth_netif = esp_netif_new(&cfg_spi);
-
-            // Attach Ethernet driver to TCP/IP stack
-            ESP_ERROR_CHECK(esp_netif_attach(eth_netif, esp_eth_new_netif_glue(eth_handles[i])));
-        }
     }
 
-    // Register user defined event handers
     ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, &eth_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &got_ip_event_handler, NULL));
+
     connect_cb = cb;
-    // Start Ethernet driver state machine
-    for (int i = 0; i < eth_port_cnt; i++) {
-        ESP_ERROR_CHECK(esp_eth_start(eth_handles[i]));
-    }
+    preferred_backend = NETWORK_BACKEND_ETHERNET;
+    set_connection_state(false);
     return 0;
 }
 
 int network_get_mac(uint8_t mac[6])
 {
-    if (eth_handles) {
-        esp_eth_ioctl(eth_handles[0], ETH_CMD_G_MAC_ADDR, mac);
-    }
+    esp_read_mac(mac, ESP_MAC_ETH);
     return 0;
+}
+
+bool network_is_connected(void)
+{
+    return network_connected;
 }
 
 int network_connect_wifi(const char *ssid, const char *password)
 {
-    ESP_LOGE(TAG, "Using ethernet now not support wifi config");
-    return 0;
+    (void)ssid;
+    (void)password;
+    return -1;
 }
 
 int network_set_auto_connect(bool enable)
@@ -380,7 +147,452 @@ int network_set_auto_connect(bool enable)
 
 bool network_get_auto_connect(void)
 {
-    return true;
+    return false;
 }
 
+network_backend_t network_get_active_backend(void)
+{
+    return active_backend;
+}
+
+network_backend_t network_get_preferred_backend(void)
+{
+    return preferred_backend;
+}
+
+int network_set_preferred_backend(network_backend_t backend)
+{
+    if (backend != NETWORK_BACKEND_ETHERNET) {
+        return -1;
+    }
+    preferred_backend = backend;
+    return 0;
+}
+
+#ifdef CONFIG_NETWORK_USE_MODEM
+int network_get_modem_signal(int *rssi, int *ber)
+{
+    (void)rssi;
+    (void)ber;
+    return -1;
+}
+
+bool network_modem_is_connected(void)
+{
+    return false;
+}
 #endif
+
+#else /* !CONFIG_NETWORK_USE_ETHERNET */
+
+#include <esp_wifi.h>
+
+#ifdef CONFIG_NETWORK_USE_MODEM
+#include "usbh_modem_board.h"
+#endif
+
+#define PART_NAME      "wifi-set"
+#define WIFI_SSID_KEY  "ssid"
+#define WIFI_PSW_KEY   "psw"
+#define WIFI_AUTO_KEY  "auto"
+
+static bool base_initialized = false;
+static bool wifi_initialized = false;
+static bool wifi_connected_flag = false;
+static bool wifi_started = false;
+static bool s_auto_connect = true;
+static bool s_connect_requested = true;
+static esp_event_handler_instance_t wifi_any_id_handler;
+static esp_event_handler_instance_t wifi_got_ip_handler;
+static esp_netif_t *wifi_netif = NULL;
+static wifi_config_t wifi_config = { 0 };
+
+#ifdef CONFIG_NETWORK_USE_MODEM
+static bool modem_initialized = false;
+static bool modem_connected_flag = false;
+#endif
+
+static void update_connection_state(void)
+{
+    bool connected = false;
+    network_backend_t backend = NETWORK_BACKEND_NONE;
+
+    ESP_LOGI(TAG,
+             "update_connection_state: pref=%d modem(init=%d conn=%d) wifi(init=%d conn=%d)",
+             preferred_backend,
+#ifdef CONFIG_NETWORK_USE_MODEM
+             modem_initialized, modem_connected_flag,
+#else
+             0, 0,
+#endif
+             wifi_initialized, wifi_connected_flag);
+
+#ifdef CONFIG_NETWORK_USE_MODEM
+    if (preferred_backend == NETWORK_BACKEND_MODEM) {
+        if (modem_initialized && modem_connected_flag) {
+            connected = true;
+            backend = NETWORK_BACKEND_MODEM;
+        } else if (wifi_initialized && wifi_connected_flag) {
+            connected = true;
+            backend = NETWORK_BACKEND_WIFI;
+        }
+    } else
+#endif
+    {
+        if (wifi_initialized && wifi_connected_flag) {
+            connected = true;
+            backend = NETWORK_BACKEND_WIFI;
+        }
+#ifdef CONFIG_NETWORK_USE_MODEM
+        else if (modem_initialized && modem_connected_flag) {
+            connected = true;
+            backend = NETWORK_BACKEND_MODEM;
+        }
+#endif
+    }
+
+#ifdef CONFIG_NETWORK_USE_MODEM
+    if (!connected && modem_initialized && modem_connected_flag) {
+        connected = true;
+        backend = NETWORK_BACKEND_MODEM;
+    }
+#endif
+    if (!connected && wifi_initialized && wifi_connected_flag) {
+        connected = true;
+        backend = NETWORK_BACKEND_WIFI;
+    }
+
+    active_backend = backend;
+    if (network_connected != connected) {
+        network_connected = connected;
+        ESP_LOGI(TAG, "Network state -> %s (backend=%d)", connected ? "up" : "down", backend);
+        if (connect_cb) {
+            connect_cb(connected);
+        }
+    }
+}
+
+static void ensure_base_init(void)
+{
+    if (base_initialized) {
+        return;
+    }
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ESP_ERROR_CHECK(nvs_flash_init());
+    } else {
+        ESP_ERROR_CHECK(ret);
+    }
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    base_initialized = true;
+}
+
+static bool load_from_nvs(void)
+{
+    nvs_handle_t wifi_nvs = 0;
+    bool load_ok = false;
+    if (nvs_open(PART_NAME, NVS_READWRITE, &wifi_nvs) == ESP_OK) {
+        uint8_t auto_flag = 0;
+        if (nvs_get_u8(wifi_nvs, WIFI_AUTO_KEY, &auto_flag) == ESP_OK) {
+            s_auto_connect = auto_flag != 0;
+        }
+        size_t size = sizeof(wifi_config.sta.ssid);
+        if (nvs_get_str(wifi_nvs, WIFI_SSID_KEY, (char *)wifi_config.sta.ssid, &size) == ESP_OK) {
+            wifi_config.sta.ssid[size] = '\0';
+            size = sizeof(wifi_config.sta.password);
+            if (nvs_get_str(wifi_nvs, WIFI_PSW_KEY, (char *)wifi_config.sta.password, &size) == ESP_OK) {
+                wifi_config.sta.password[size] = '\0';
+                load_ok = true;
+            }
+        }
+        nvs_close(wifi_nvs);
+    }
+    return load_ok;
+}
+
+static void store_to_nvs(void)
+{
+    nvs_handle_t wifi_nvs = 0;
+    if (nvs_open(PART_NAME, NVS_READWRITE, &wifi_nvs) == ESP_OK) {
+        nvs_set_str(wifi_nvs, WIFI_SSID_KEY, (char *)wifi_config.sta.ssid);
+        nvs_set_str(wifi_nvs, WIFI_PSW_KEY, (char *)wifi_config.sta.password);
+        nvs_set_u8(wifi_nvs, WIFI_AUTO_KEY, s_auto_connect ? 1 : 0);
+        nvs_commit(wifi_nvs);
+        nvs_close(wifi_nvs);
+    }
+}
+
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                               int32_t event_id, void *event_data)
+{
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        if (s_connect_requested) {
+            esp_wifi_connect();
+        } else {
+            ESP_LOGI(TAG, "Wi-Fi STA started, auto-connect disabled");
+        }
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_connected_flag = false;
+        update_connection_state();
+        if (s_connect_requested) {
+            esp_wifi_connect();
+            ESP_LOGI(TAG, "Retry connect AP");
+        }
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
+        wifi_connected_flag = true;
+        update_connection_state();
+        store_to_nvs();
+    }
+}
+
+static int wifi_backend_init(const char *ssid, const char *password, bool autostart)
+{
+    ESP_LOGI(TAG, "wifi_backend_init autostart=%d", autostart);
+    ensure_base_init();
+    if (!wifi_netif) {
+        wifi_netif = esp_netif_create_default_wifi_sta();
+    }
+    if (!wifi_initialized) {
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+        ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                            &wifi_event_handler, NULL, &wifi_any_id_handler));
+        ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                            &wifi_event_handler, NULL, &wifi_got_ip_handler));
+        wifi_initialized = true;
+    }
+
+    bool updated = false;
+    if (ssid && ssid[0]) {
+        size_t len = MIN(sizeof(wifi_config.sta.ssid) - 1, strlen(ssid));
+        memcpy(wifi_config.sta.ssid, ssid, len);
+        wifi_config.sta.ssid[len] = '\0';
+        updated = true;
+    }
+    if (password && password[0]) {
+        size_t len = MIN(sizeof(wifi_config.sta.password) - 1, strlen(password));
+        memcpy(wifi_config.sta.password, password, len);
+        wifi_config.sta.password[len] = '\0';
+        updated = true;
+    }
+    if (!updated) {
+        load_from_nvs();
+    }
+
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    s_connect_requested = autostart ? s_auto_connect : false;
+
+    if (autostart && s_connect_requested) {
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        ESP_ERROR_CHECK(esp_wifi_start());
+        wifi_started = true;
+    }
+
+    update_connection_state();
+    return 0;
+}
+
+#ifdef CONFIG_NETWORK_USE_MODEM
+static void modem_event_handler(void *arg, esp_event_base_t event_base,
+                                int32_t event_id, void *event_data)
+{
+    (void)arg;
+    (void)event_base;
+    (void)event_data;
+    ESP_LOGI(TAG, "Modem event id=%ld", (long)event_id);
+    switch (event_id) {
+        case MODEM_EVENT_NET_CONN:
+            ESP_LOGI(TAG, "Modem PPP connected");
+            modem_connected_flag = true;
+            update_connection_state();
+            break;
+        case MODEM_EVENT_NET_DISCONN:
+            ESP_LOGW(TAG, "Modem PPP disconnected");
+            modem_connected_flag = false;
+            update_connection_state();
+            break;
+        default:
+            break;
+    }
+}
+
+static esp_err_t modem_backend_init(void)
+{
+    if (modem_initialized) {
+        return ESP_OK;
+    }
+    ensure_base_init();
+    modem_config_t modem_cfg = MODEM_DEFAULT_CONFIG();
+    modem_cfg.handler = modem_event_handler;
+    esp_err_t err = modem_board_init(&modem_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "modem_board_init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    ESP_ERROR_CHECK(esp_event_handler_register(MODEM_BOARD_EVENT, ESP_EVENT_ANY_ID, modem_event_handler, NULL));
+#ifdef CONFIG_MODEM_PPP_APN
+    modem_board_set_apn(CONFIG_MODEM_PPP_APN, false);
+#endif
+    modem_initialized = true;
+    modem_board_ppp_auto_connect(true);
+    update_connection_state();
+    return ESP_OK;
+}
+#endif
+
+int network_init(const char *ssid, const char *password, network_connect_cb cb)
+{
+    connect_cb = cb;
+#ifdef CONFIG_NETWORK_USE_MODEM
+    esp_err_t modem_err = modem_backend_init();
+    ESP_LOGI(TAG, "network_init: modem_err=%s preferred=%d", esp_err_to_name(modem_err), preferred_backend);
+    if (modem_err == ESP_OK && preferred_backend == NETWORK_BACKEND_MODEM) {
+        wifi_backend_init(ssid, password, false);
+        return 0;
+    }
+    if (modem_err != ESP_OK) {
+        ESP_LOGW(TAG, "Modem init failed (%s), using Wi-Fi", esp_err_to_name(modem_err));
+        preferred_backend = NETWORK_BACKEND_WIFI;
+    }
+    wifi_backend_init(ssid, password, true);
+    return 0;
+#else
+    preferred_backend = NETWORK_BACKEND_WIFI;
+    return wifi_backend_init(ssid, password, true);
+#endif
+}
+
+int network_get_mac(uint8_t mac[6])
+{
+    if (wifi_initialized && esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
+        return 0;
+    }
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    return 0;
+}
+
+bool network_is_connected(void)
+{
+    return network_connected;
+}
+
+int network_connect_wifi(const char *ssid, const char *password)
+{
+    preferred_backend = NETWORK_BACKEND_WIFI;
+    wifi_backend_init(ssid, password, true);
+    s_connect_requested = true;
+    if (wifi_started) {
+        esp_wifi_disconnect();
+        esp_wifi_stop();
+    }
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_ERROR_CHECK(esp_wifi_start());
+    wifi_started = true;
+    return 0;
+}
+
+int network_set_auto_connect(bool enable)
+{
+    s_auto_connect = enable;
+    store_to_nvs();
+    if (!enable && wifi_started) {
+        s_connect_requested = false;
+        esp_wifi_disconnect();
+    }
+    if (enable && wifi_initialized && !wifi_started && preferred_backend == NETWORK_BACKEND_WIFI) {
+        wifi_backend_init(NULL, NULL, true);
+    }
+    return 0;
+}
+
+bool network_get_auto_connect(void)
+{
+    return s_auto_connect;
+}
+
+network_backend_t network_get_active_backend(void)
+{
+    return active_backend;
+}
+
+network_backend_t network_get_preferred_backend(void)
+{
+    return preferred_backend;
+}
+
+int network_set_preferred_backend(network_backend_t backend)
+{
+    if (backend == preferred_backend) {
+        ESP_LOGI(TAG, "preferred backend unchanged (%d)", backend);
+        return 0;
+    }
+    if (backend == NETWORK_BACKEND_WIFI) {
+        ESP_LOGI(TAG, "Switch preferred backend to Wi-Fi");
+        preferred_backend = backend;
+        if (!wifi_initialized) {
+            wifi_backend_init(NULL, NULL, true);
+        }
+        update_connection_state();
+        return 0;
+    }
+#ifdef CONFIG_NETWORK_USE_MODEM
+    if (backend == NETWORK_BACKEND_MODEM) {
+        ESP_LOGI(TAG, "Switch preferred backend to Modem");
+        if (modem_backend_init() == ESP_OK) {
+            preferred_backend = backend;
+            update_connection_state();
+            return 0;
+        }
+        return -1;
+    }
+#endif
+    return -1;
+}
+
+#ifdef CONFIG_NETWORK_USE_MODEM
+int network_get_modem_signal(int *rssi, int *ber)
+{
+    if (!modem_initialized) {
+        return -1;
+    }
+    int local_rssi = 0;
+    int local_ber = 0;
+    if (modem_board_get_signal_quality(&local_rssi, &local_ber) != ESP_OK) {
+        return -1;
+    }
+    if (rssi) {
+        *rssi = local_rssi;
+    }
+    if (ber) {
+        *ber = local_ber;
+    }
+    return 0;
+}
+
+bool network_modem_is_connected(void)
+{
+    return modem_initialized && modem_connected_flag;
+}
+#else
+int network_get_modem_signal(int *rssi, int *ber)
+{
+    (void)rssi;
+    (void)ber;
+    return -1;
+}
+
+bool network_modem_is_connected(void)
+{
+    return false;
+}
+#endif
+
+#endif /* CONFIG_NETWORK_USE_ETHERNET */

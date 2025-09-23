@@ -21,6 +21,7 @@
 #include "intercom_ui/intercom_ui.h"
 #include "iot_client.h"
 #include "common.h"
+#include "network.h"
 #include "esp_app_desc.h"
 
 static const char *TAG = "LVGL_HOME";
@@ -369,6 +370,20 @@ static const char *call_state_str(video_call_state_t state)
     }
 }
 
+static const char *backend_to_string(network_backend_t backend)
+{
+    switch (backend) {
+        case NETWORK_BACKEND_WIFI:
+            return "Wi-Fi";
+        case NETWORK_BACKEND_MODEM:
+            return "4G";
+        case NETWORK_BACKEND_ETHERNET:
+            return "Ethernet";
+        default:
+            return "None";
+    }
+}
+
 static void ensure_diag_screen_created(void)
 {
     if (s_diag_screen) {
@@ -407,11 +422,33 @@ static void update_diag_content(void)
     video_call_state_t call_state = video_call_get_state();
     const esp_app_desc_t *desc = esp_app_get_description();
 
-    char buf[256];
+    network_backend_t pref_backend = network_get_preferred_backend();
+    network_backend_t active_backend_local = network_get_active_backend();
+    const char *pref_backend_str = backend_to_string(pref_backend);
+    const char *active_backend_str = backend_to_string(active_backend_local);
+
+#ifdef CONFIG_NETWORK_USE_MODEM
+    bool modem_online = network_modem_is_connected();
+    int modem_rssi = 0;
+    int modem_ber = 0;
+    char modem_signal[32];
+    if (network_get_modem_signal(&modem_rssi, &modem_ber) == 0) {
+        snprintf(modem_signal, sizeof(modem_signal), "%d dBm / BER %d", modem_rssi, modem_ber);
+    } else {
+        strlcpy(modem_signal, "n/a", sizeof(modem_signal));
+    }
+#endif
+
+    char buf[384];
     snprintf(buf, sizeof(buf),
              "MAC: %s\n"
              "MQTT: %s\n"
              "Network: %s (%d)\n"
+             "Backend (pref/cur): %s / %s\n"
+#ifdef CONFIG_NETWORK_USE_MODEM
+             "PPP: %s\n"
+             "Signal: %s\n"
+#endif
              "ICE: %s (%d)\n"
              "Volume: %d%%\n"
              "Sound: %s\n"
@@ -420,6 +457,11 @@ static void update_diag_content(void)
              mac ? mac : "unknown",
              mqtt_connected ? "Connected" : "Offline",
              network_mode_str(network_mode), network_mode,
+             pref_backend_str, active_backend_str,
+#ifdef CONFIG_NETWORK_USE_MODEM
+             modem_online ? "Connected" : "Offline",
+             modem_signal,
+#endif
              ice_mode_str(ice_mode), ice_mode,
              volume,
              sound_on ? "On" : "Off",

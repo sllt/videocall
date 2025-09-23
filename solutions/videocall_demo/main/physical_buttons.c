@@ -12,6 +12,7 @@
 #include "esp_system.h"
 
 #include "iot_client.h"
+#include "common.h"
 
 #include "settings.h"
 
@@ -89,6 +90,7 @@ static void button_task(void *arg)
                     if (!current_level) {
                         press_ticks[i] = xTaskGetTickCount();
                         long_triggered[i] = false;
+                        app_backlight_user_activity();
                         if (i == INDEX_RF_D2) {
                             iot_client_report_alarm(IOT_ALARM_SENSOR_GAS);
                         } else if (i == INDEX_RF_D1) {

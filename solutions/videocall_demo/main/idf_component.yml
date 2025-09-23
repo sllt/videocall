@@ -13,3 +13,16 @@ dependencies:
     version: "1.0.4"
     rules:
     - if: target in [esp32p4, esp32s3]
+  # 4G USB modem + auxiliary stacks
+  espressif/iot_usbh_modem:
+    version: "^1.2.0"
+  espressif/esp_wifi_remote:
+    version: "^0.15.2"
+  espressif/esp_hosted:
+    version: "^1.4.1"
+  espressif/json_parser:
+    version: "^1.0.3"
+  espressif/led_indicator:
+    version: "^2.0.1"
+  espressif/cmake_utilities:
+    version: "^0.5.3"

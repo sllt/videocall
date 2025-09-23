@@ -128,6 +128,12 @@ static void video_call_change_state(video_call_state_t state)
     } else {
         message_led_set_blue();
     }
+    if (state == VIDEO_CALL_STATE_RINGING || state == VIDEO_CALL_STATE_CONNECTING || state == VIDEO_CALL_STATE_CONNECTED) {
+        app_backlight_pause_dim(true);
+        app_backlight_user_activity();
+    } else if (state == VIDEO_CALL_STATE_NONE) {
+        app_backlight_pause_dim(false);
+    }
     intercom_update_state(state, previous_state);
 }
 
@@ -273,8 +279,11 @@ static void key_monitor_thread(void *arg)
 
 int start_webrtc(char *url)
 {
-    if (network_is_connected() == false) {
-        ESP_LOGE(TAG, "Wifi not connected yet");
+    bool connected = network_is_connected();
+    network_backend_t backend = network_get_active_backend();
+    ESP_LOGI(TAG, "start_webrtc: connected=%d backend=%d", connected, backend);
+    if (!connected) {
+        ESP_LOGE(TAG, "Network not connected yet");
         return -1;
     }
     if (url[0] == 0) {

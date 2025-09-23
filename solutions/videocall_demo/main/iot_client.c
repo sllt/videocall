@@ -27,6 +27,7 @@
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
 #include "common.h"
+#include "network.h"
 #include "lvgl_home.h"
 
 #define TAG "IOT_CLIENT"
@@ -79,7 +80,12 @@ static bool                     s_mqtt_connected = false;
 static iot_credentials_t s_credentials = { 0 };
 static bool              s_has_credentials = false;
 static bool              s_props_loaded = false;
-static int               s_network_mode = 0;
+static int               s_network_mode =
+#if CONFIG_NETWORK_PREFERRED_MODEM
+    1;
+#else
+    0;
+#endif
 static int               s_ice_mode = 0;
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
@@ -653,7 +659,10 @@ static void publish_properties(void)
     cJSON *params = cJSON_CreateObject();
     cJSON_AddNumberToObject(params, "ringVolume", audio_get_volume_percent());
     cJSON_AddBoolToObject(params, "soundEnabled", sound_control_is_enabled());
-    cJSON_AddNumberToObject(params, "networkMode", s_network_mode);
+    network_backend_t backend = network_get_active_backend();
+    int current_mode = (backend == NETWORK_BACKEND_MODEM) ? 1 : 0;
+    s_network_mode = current_mode;
+    cJSON_AddNumberToObject(params, "networkMode", current_mode);
     cJSON_AddNumberToObject(params, "iceMode", s_ice_mode);
     const esp_app_desc_t *desc = esp_app_get_description();
     cJSON_AddStringToObject(params, "firmwareVersion", desc ? desc->version : "unknown");
@@ -975,6 +984,7 @@ static void handle_service_call(const char *service_id, const char *payload, int
             if (network_connect_wifi(ssid, password) == 0) {
                 success = true;
                 network_set_auto_connect(true);
+                network_set_preferred_backend(NETWORK_BACKEND_WIFI);
                 s_network_mode = 0;
                 save_property_value(KEY_NETWORK_MODE, s_network_mode);
             } else {
@@ -1028,9 +1038,14 @@ static void handle_service_call(const char *service_id, const char *payload, int
         if (!valid) {
             msg = "invalid params";
         } else {
-            s_network_mode = mode;
-            save_property_value(KEY_NETWORK_MODE, s_network_mode);
-            success = true;
+            network_backend_t backend_choice = mode == 0 ? NETWORK_BACKEND_WIFI : NETWORK_BACKEND_MODEM;
+            if (network_set_preferred_backend(backend_choice) == 0) {
+                s_network_mode = mode;
+                save_property_value(KEY_NETWORK_MODE, s_network_mode);
+                success = true;
+            } else {
+                msg = "backend unsupported";
+            }
         }
         cJSON *data = cJSON_CreateObject();
         cJSON_AddBoolToObject(data, "result", success && valid);
@@ -1087,6 +1102,7 @@ esp_err_t iot_client_start(void)
         xSemaphoreGive(s_mutex);
         return ESP_OK;
     }
+    ESP_LOGI(TAG, "Starting IoT client worker");
     if (s_worker_task == NULL && !s_stop_worker) {
         s_stop_worker = false;
         if (xTaskCreate(worker_task, "iot_worker", 6 * 1024, NULL, 5, &s_worker_task) != pdPASS) {

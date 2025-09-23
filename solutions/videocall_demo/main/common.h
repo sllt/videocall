@@ -121,6 +121,9 @@ void webrtc_ui_open_door(void *ctx);
 video_call_state_t video_call_get_state(void);
 bool video_call_is_initiator(void);
 
+void app_backlight_user_activity(void);
+void app_backlight_pause_dim(bool pause);
+
 #ifdef __cplusplus
 }
 #endif

@@ -20,6 +20,13 @@ extern "C" {
  */
 typedef int (*network_connect_cb)(bool connected);
 
+typedef enum {
+    NETWORK_BACKEND_NONE = 0,
+    NETWORK_BACKEND_WIFI,
+    NETWORK_BACKEND_MODEM,
+    NETWORK_BACKEND_ETHERNET,
+} network_backend_t;
+
 /**
  * @brief  Initialize network
  *
@@ -78,6 +85,30 @@ int network_set_auto_connect(bool enable);
  * @brief  Get auto-connect flag stored in NVS
  */
 bool network_get_auto_connect(void);
+
+#ifdef CONFIG_NETWORK_USE_MODEM
+/**
+ * @brief Get modem signal quality (RSSI/BER). Returns 0 on success.
+ */
+int network_get_modem_signal(int *rssi, int *ber);
+
+bool network_modem_is_connected(void);
+#endif
+
+/**
+ * @brief Get currently active network backend.
+ */
+network_backend_t network_get_active_backend(void);
+
+/**
+ * @brief Get preferred backend.
+ */
+network_backend_t network_get_preferred_backend(void);
+
+/**
+ * @brief Set preferred backend at runtime.
+ */
+int network_set_preferred_backend(network_backend_t backend);
 
 #ifdef __cplusplus
 }
