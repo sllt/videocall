@@ -11,6 +11,8 @@
 #include "nvs_flash.h"
 #include "esp_system.h"
 
+#include "iot_client.h"
+
 #include "settings.h"
 
 #define BUTTON_POLL_PERIOD_MS 20
@@ -24,7 +26,26 @@ static const gpio_num_t s_button_pins[] = {
     PHYSICAL_BUTTON_GPIO_0,
     PHYSICAL_BUTTON_GPIO_1,
     PHYSICAL_BUTTON_GPIO_2,
+    RF315_GPIO_D3,
+    RF315_GPIO_D2,
+    RF315_GPIO_D1,
+    RF315_GPIO_D0,
 };
+
+static const char *s_button_labels[] = {
+    "BTN0",
+    "BTN1",
+    "BTN2",
+    "315_D3",
+    "315_D2",
+    "315_D1",
+    "315_D0",
+};
+
+#define INDEX_RF_D3 3
+#define INDEX_RF_D2 4
+#define INDEX_RF_D1 5
+#define INDEX_RF_D0 6
 
 #define BUTTON_COUNT (sizeof(s_button_pins) / sizeof(s_button_pins[0]))
 
@@ -34,7 +55,7 @@ static void trigger_factory_reset(void);
 static uint8_t read_button_mask(void)
 {
     uint8_t mask = 0;
-    for (size_t i = 0; i < sizeof(s_button_pins) / sizeof(s_button_pins[0]); ++i) {
+    for (size_t i = 0; i < BUTTON_COUNT; ++i) {
         int level = gpio_get_level(s_button_pins[i]);
         mask |= (level & 0x1) << i;
     }
@@ -68,11 +89,19 @@ static void button_task(void *arg)
                     if (!current_level) {
                         press_ticks[i] = xTaskGetTickCount();
                         long_triggered[i] = false;
+                        if (i == INDEX_RF_D2) {
+                            iot_client_report_alarm(IOT_ALARM_SENSOR_GAS);
+                        } else if (i == INDEX_RF_D1) {
+                            iot_client_report_alarm(IOT_ALARM_SENSOR_EMERGENCY);
+                        } else if (i == INDEX_RF_D0) {
+                            iot_client_report_alarm(IOT_ALARM_SENSOR_INFRARED);
+                        }
                     } else {
                         press_ticks[i] = 0;
                         long_triggered[i] = false;
                     }
-                    ESP_LOGI(TAG, "GPIO %d %s", s_button_pins[i], current_level ? "released" : "pressed");
+                    ESP_LOGI(TAG, "%s (GPIO %d) %s", s_button_labels[i], s_button_pins[i],
+                             current_level ? "released" : "pressed");
                 }
             } else {
                 debounce_counters[i] = 0;
@@ -94,7 +123,9 @@ static void button_task(void *arg)
 
 static void trigger_factory_reset(void)
 {
-    ESP_LOGW(TAG, "Factory reset triggered by GPIO %d long press", s_button_pins[FACTORY_RESET_BUTTON_INDEX]);
+    ESP_LOGW(TAG, "Factory reset triggered by %s (GPIO %d) long press",
+             s_button_labels[FACTORY_RESET_BUTTON_INDEX],
+             s_button_pins[FACTORY_RESET_BUTTON_INDEX]);
     esp_err_t err = nvs_flash_erase();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Factory reset failed to erase NVS: %s", esp_err_to_name(err));
@@ -115,7 +146,11 @@ esp_err_t physical_buttons_init(void)
     const gpio_config_t cfg = {
         .pin_bit_mask = (1ULL << PHYSICAL_BUTTON_GPIO_0) |
                         (1ULL << PHYSICAL_BUTTON_GPIO_1) |
-                        (1ULL << PHYSICAL_BUTTON_GPIO_2),
+                        (1ULL << PHYSICAL_BUTTON_GPIO_2) |
+                        (1ULL << RF315_GPIO_D3) |
+                        (1ULL << RF315_GPIO_D2) |
+                        (1ULL << RF315_GPIO_D1) |
+                        (1ULL << RF315_GPIO_D0),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -129,7 +164,8 @@ esp_err_t physical_buttons_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "Physical buttons initialised (GPIOs: %d, %d, %d)",
-             PHYSICAL_BUTTON_GPIO_0, PHYSICAL_BUTTON_GPIO_1, PHYSICAL_BUTTON_GPIO_2);
+    ESP_LOGI(TAG, "Physical buttons initialised (GPIOs: %d, %d, %d, %d, %d, %d, %d)",
+             PHYSICAL_BUTTON_GPIO_0, PHYSICAL_BUTTON_GPIO_1, PHYSICAL_BUTTON_GPIO_2,
+             RF315_GPIO_D3, RF315_GPIO_D2, RF315_GPIO_D1, RF315_GPIO_D0);
     return ESP_OK;
 }

@@ -28,7 +28,14 @@ void iot_client_stop(void);
  */
 const char *iot_get_unique_mac(void);
 
+typedef enum {
+    IOT_ALARM_SENSOR_EMERGENCY,
+    IOT_ALARM_SENSOR_INFRARED,
+    IOT_ALARM_SENSOR_GAS,
+} iot_alarm_sensor_type_t;
+
+esp_err_t iot_client_report_alarm(iot_alarm_sensor_type_t type);
+
 #ifdef __cplusplus
 }
 #endif
-

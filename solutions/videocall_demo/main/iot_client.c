@@ -25,6 +25,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "common.h"
 #include "lvgl_home.h"
 
@@ -69,6 +70,8 @@ static esp_mqtt_client_handle_t s_mqtt = NULL;
 static TaskHandle_t             s_worker_task = NULL;
 static TaskHandle_t             s_ota_task = NULL;
 static TaskHandle_t             s_property_task = NULL;
+static TaskHandle_t             s_alarm_task = NULL;
+static QueueHandle_t            s_alarm_queue = NULL;
 static bool                     s_stop_worker = false;
 static SemaphoreHandle_t        s_mutex;
 
@@ -91,6 +94,10 @@ static void schedule_property_report(bool immediate);
 static void load_property_state(void);
 static void save_property_value(const char *key, int value);
 static void publish_properties(void);
+static void alarm_task(void *arg);
+static void ensure_alarm_worker(void);
+static esp_err_t send_alarm_report(iot_alarm_sensor_type_t type);
+static const char *alarm_sensor_to_string(iot_alarm_sensor_type_t type);
 
 typedef struct {
     char request_id[64];
@@ -98,6 +105,10 @@ typedef struct {
     char version[64];
     char task_id[64];
 } ota_request_t;
+
+typedef struct {
+    iot_alarm_sensor_type_t type;
+} alarm_event_t;
 
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 {
@@ -633,8 +644,8 @@ static void publish_properties(void)
     char id_buf[32];
     uint32_t rand_id = esp_random();
     snprintf(id_buf, sizeof(id_buf), "%08" PRIX32, rand_id);
+    cJSON_AddStringToObject(root, "method", "thing.property.post");
     cJSON_AddStringToObject(root, "id", id_buf);
-    cJSON_AddStringToObject(root, "version", "1.0");
     cJSON *params = cJSON_CreateObject();
     cJSON_AddNumberToObject(params, "ringVolume", audio_get_volume_percent());
     cJSON_AddBoolToObject(params, "soundEnabled", sound_control_is_enabled());
@@ -643,6 +654,7 @@ static void publish_properties(void)
     const esp_app_desc_t *desc = esp_app_get_description();
     cJSON_AddStringToObject(params, "firmwareVersion", desc ? desc->version : "unknown");
     cJSON_AddItemToObject(root, "params", params);
+    cJSON_AddStringToObject(root, "version", "1.0");
     char *payload = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!payload) {
@@ -651,6 +663,128 @@ static void publish_properties(void)
     esp_mqtt_client_publish(s_mqtt, topic, payload, 0, 1, 0);
     ESP_LOGI(TAG, "Property post -> %s", payload);
     free(payload);
+}
+
+static const char *alarm_sensor_to_string(iot_alarm_sensor_type_t type)
+{
+    switch (type) {
+        case IOT_ALARM_SENSOR_EMERGENCY:
+            return "emergency";
+        case IOT_ALARM_SENSOR_INFRARED:
+            return "infrared";
+        case IOT_ALARM_SENSOR_GAS:
+            return "gas";
+        default:
+            return NULL;
+    }
+}
+
+static esp_err_t send_alarm_report(iot_alarm_sensor_type_t type)
+{
+    const char *sensor = alarm_sensor_to_string(type);
+    if (!sensor) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ensure_credentials();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    char url[256];
+    snprintf(url, sizeof(url), "https://things.uu-shequ.com/api/doorbell/%s/alarm/report",
+             s_credentials.device_id);
+
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_POST,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 8000,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        return ESP_FAIL;
+    }
+
+    char body[64];
+    int len = snprintf(body, sizeof(body), "{\"sensorType\":\"%s\"}", sensor);
+    if (len < 0 || len >= (int)sizeof(body)) {
+        esp_http_client_cleanup(client);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_header(client, "Authorization", BASIC_AUTH_HEADER);
+    esp_http_client_set_post_field(client, body, len);
+
+    err = esp_http_client_perform(client);
+    if (err == ESP_OK) {
+        int status = esp_http_client_get_status_code(client);
+        if (status != 200) {
+            ESP_LOGE(TAG, "Alarm report failed, HTTP %d", status);
+            err = ESP_FAIL;
+        } else {
+            ESP_LOGI(TAG, "Alarm report sent: %s", sensor);
+        }
+    } else {
+        ESP_LOGE(TAG, "Alarm report request error: %s", esp_err_to_name(err));
+    }
+
+    esp_http_client_cleanup(client);
+    return err;
+}
+
+static void alarm_task(void *arg)
+{
+    (void)arg;
+    alarm_event_t evt;
+    while (1) {
+        if (xQueueReceive(s_alarm_queue, &evt, portMAX_DELAY) == pdTRUE) {
+            int attempts = 0;
+            esp_err_t err = ESP_FAIL;
+            while (attempts < 3) {
+                err = send_alarm_report(evt.type);
+                if (err == ESP_OK) {
+                    break;
+                }
+                attempts++;
+                vTaskDelay(pdMS_TO_TICKS(2000));
+            }
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to send alarm after %d attempts", attempts);
+            }
+        }
+    }
+}
+
+static void ensure_alarm_worker(void)
+{
+    if (!s_alarm_queue) {
+        s_alarm_queue = xQueueCreate(8, sizeof(alarm_event_t));
+        if (!s_alarm_queue) {
+            ESP_LOGE(TAG, "Failed to create alarm queue");
+            return;
+        }
+    }
+    if (!s_alarm_task) {
+        if (xTaskCreate(alarm_task, "iot_alarm", 4096, NULL, 5, &s_alarm_task) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create alarm task");
+            s_alarm_task = NULL;
+        }
+    }
+}
+
+esp_err_t iot_client_report_alarm(iot_alarm_sensor_type_t type)
+{
+    ensure_alarm_worker();
+    if (!s_alarm_queue) {
+        return ESP_FAIL;
+    }
+    alarm_event_t evt = { .type = type };
+    if (xQueueSend(s_alarm_queue, &evt, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Alarm queue full, dropping event");
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
 }
 
 static void handle_service_call(const char *service_id, const char *payload, int payload_len)

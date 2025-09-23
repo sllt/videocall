@@ -80,6 +80,14 @@ extern "C" {
 #define PHYSICAL_BUTTON_GPIO_1 3
 #define PHYSICAL_BUTTON_GPIO_2 4
 
+/**
+ * @brief 315 MHz decoder data GPIOs
+ */
+#define RF315_GPIO_D3 20
+#define RF315_GPIO_D2 21
+#define RF315_GPIO_D1 22
+#define RF315_GPIO_D0 23
+
 #ifdef __cplusplus
 }
 #endif
