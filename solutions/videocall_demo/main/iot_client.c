@@ -74,6 +74,7 @@ static TaskHandle_t             s_alarm_task = NULL;
 static QueueHandle_t            s_alarm_queue = NULL;
 static bool                     s_stop_worker = false;
 static SemaphoreHandle_t        s_mutex;
+static bool                     s_mqtt_connected = false;
 
 static iot_credentials_t s_credentials = { 0 };
 static bool              s_has_credentials = false;
@@ -98,6 +99,7 @@ static void alarm_task(void *arg);
 static void ensure_alarm_worker(void);
 static esp_err_t send_alarm_report(iot_alarm_sensor_type_t type);
 static const char *alarm_sensor_to_string(iot_alarm_sensor_type_t type);
+static esp_err_t perform_simple_post(const char *url_path, const char *body, int body_len);
 
 typedef struct {
     char request_id[64];
@@ -359,11 +361,13 @@ static esp_err_t handle_mqtt_event(esp_mqtt_event_handle_t event)
 {
     switch (event->event_id) {
         case MQTT_EVENT_CONNECTED:
+            s_mqtt_connected = true;
             ESP_LOGI(TAG, "MQTT connected");
             subscribe_service_topics();
             schedule_property_report(true);
             break;
         case MQTT_EVENT_DISCONNECTED:
+            s_mqtt_connected = false;
             ESP_LOGW(TAG, "MQTT disconnected");
             break;
         case MQTT_EVENT_DATA:
@@ -679,20 +683,10 @@ static const char *alarm_sensor_to_string(iot_alarm_sensor_type_t type)
     }
 }
 
-static esp_err_t send_alarm_report(iot_alarm_sensor_type_t type)
+static esp_err_t perform_simple_post(const char *url_path, const char *body, int body_len)
 {
-    const char *sensor = alarm_sensor_to_string(type);
-    if (!sensor) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    esp_err_t err = ensure_credentials();
-    if (err != ESP_OK) {
-        return err;
-    }
-
     char url[256];
-    snprintf(url, sizeof(url), "https://things.uu-shequ.com/api/doorbell/%s/alarm/report",
-             s_credentials.device_id);
+    snprintf(url, sizeof(url), "https://things.uu-shequ.com%s", url_path);
 
     esp_http_client_config_t cfg = {
         .url = url,
@@ -705,31 +699,50 @@ static esp_err_t send_alarm_report(iot_alarm_sensor_type_t type)
         return ESP_FAIL;
     }
 
-    char body[64];
-    int len = snprintf(body, sizeof(body), "{\"sensorType\":\"%s\"}", sensor);
-    if (len < 0 || len >= (int)sizeof(body)) {
-        esp_http_client_cleanup(client);
-        return ESP_ERR_INVALID_SIZE;
-    }
-
     esp_http_client_set_header(client, "Content-Type", "application/json");
     esp_http_client_set_header(client, "Authorization", BASIC_AUTH_HEADER);
-    esp_http_client_set_post_field(client, body, len);
+    if (body && body_len > 0) {
+        esp_http_client_set_post_field(client, body, body_len);
+    }
 
-    err = esp_http_client_perform(client);
+    esp_err_t err = esp_http_client_perform(client);
     if (err == ESP_OK) {
         int status = esp_http_client_get_status_code(client);
         if (status != 200) {
-            ESP_LOGE(TAG, "Alarm report failed, HTTP %d", status);
+            ESP_LOGE(TAG, "HTTP %s failed, status %d", url_path, status);
             err = ESP_FAIL;
-        } else {
-            ESP_LOGI(TAG, "Alarm report sent: %s", sensor);
         }
     } else {
-        ESP_LOGE(TAG, "Alarm report request error: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "HTTP %s error: %s", url_path, esp_err_to_name(err));
     }
 
     esp_http_client_cleanup(client);
+    return err;
+}
+
+static esp_err_t send_alarm_report(iot_alarm_sensor_type_t type)
+{
+    const char *sensor = alarm_sensor_to_string(type);
+    if (!sensor) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ensure_credentials();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    char body[64];
+    int len = snprintf(body, sizeof(body), "{\"sensorType\":\"%s\"}", sensor);
+    if (len < 0 || len >= (int)sizeof(body)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    char path[128];
+    snprintf(path, sizeof(path), "/api/doorbell/%s/alarm/report", s_credentials.device_id);
+    err = perform_simple_post(path, body, len);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Alarm report sent: %s", sensor);
+    }
     return err;
 }
 
@@ -785,6 +798,43 @@ esp_err_t iot_client_report_alarm(iot_alarm_sensor_type_t type)
         return ESP_ERR_TIMEOUT;
     }
     return ESP_OK;
+}
+
+esp_err_t iot_client_request_open_door(void)
+{
+    esp_err_t err = ensure_credentials();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    const char *mac = iot_get_unique_mac();
+    char body[64];
+    int len = snprintf(body, sizeof(body), "{\"macAddress\":\"%s\"}", mac ? mac : "");
+    if (len < 0 || len >= (int)sizeof(body)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    esp_err_t post_err = perform_simple_post("/api/doorbell/open-door", body, len);
+    if (post_err == ESP_OK) {
+        ESP_LOGI(TAG, "Open-door request sent");
+    }
+    return post_err;
+}
+
+bool iot_client_is_mqtt_connected(void)
+{
+    return s_mqtt_connected;
+}
+
+int iot_client_get_network_mode(void)
+{
+    load_property_state();
+    return s_network_mode;
+}
+
+int iot_client_get_ice_mode(void)
+{
+    load_property_state();
+    return s_ice_mode;
 }
 
 static void handle_service_call(const char *service_id, const char *payload, int payload_len)

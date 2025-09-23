@@ -57,6 +57,11 @@ static const char *TAG = "Webrtc_Test";
 
 static bool s_sound_enabled = true;
 static bool s_sound_loaded = false;
+static uint32_t s_diag_press_count = 0;
+static int64_t s_diag_last_press_time = 0;
+
+#define DIAG_TRIGGER_COUNT 5
+#define DIAG_TRIGGER_TIMEOUT_MS 2000
 
 static struct {
     struct arg_str *room_id;
@@ -644,6 +649,29 @@ static void beeper_pulse(uint32_t duration_ms)
     esp_timer_start_once(s_beeper_timer, duration_ms * 1000);
 }
 
+static void handle_snapshot_secret(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (lvgl_home_diag_visible()) {
+        lvgl_home_toggle_diag_panel();
+        s_diag_press_count = 0;
+        s_diag_last_press_time = now;
+        ESP_LOGI(TAG, "Diagnostic panel hidden");
+        return;
+    }
+
+    if ((now - s_diag_last_press_time) > DIAG_TRIGGER_TIMEOUT_MS * 1000LL) {
+        s_diag_press_count = 0;
+    }
+    s_diag_last_press_time = now;
+    s_diag_press_count++;
+    if (s_diag_press_count >= DIAG_TRIGGER_COUNT) {
+        lvgl_home_toggle_diag_panel();
+        s_diag_press_count = 0;
+        ESP_LOGI(TAG, "Diagnostic panel toggled on");
+    }
+}
+
 static void touch_keys_on_event(uint8_t code)
 {
     if (code == TOUCH_KEY_CODE_NONE) {
@@ -657,6 +685,7 @@ static void touch_keys_on_event(uint8_t code)
     switch (code) {
         case 0x00:
             ESP_LOGI(TAG, "Message view key pressed (reserved)");
+            s_diag_press_count = 0;
             break;
         case 0x01:
         {
@@ -664,17 +693,21 @@ static void touch_keys_on_event(uint8_t code)
             if (vol >= 0) {
                 intercom_ui_show_volume(vol);
             }
+            s_diag_press_count = 0;
             break;
         }
         case 0x02:
             ESP_LOGI(TAG, "Visitor snapshot key pressed (reserved)");
+            handle_snapshot_secret();
             break;
         case 0x03:
             if (call_state == VIDEO_CALL_STATE_CONNECTED) {
                 intercom_ui_handle_open_door();
-            } else {
-                ESP_LOGW(TAG, "Open door ignored: no active call");
             }
+            if (iot_client_request_open_door() != ESP_OK) {
+                ESP_LOGW(TAG, "Open door request failed to send");
+            }
+            s_diag_press_count = 0;
             break;
         case 0x04:
             if (call_state == VIDEO_CALL_STATE_CONNECTED) {
@@ -684,6 +717,7 @@ static void touch_keys_on_event(uint8_t code)
             } else {
                 ESP_LOGW(TAG, "Answer ignored: no incoming call");
             }
+            s_diag_press_count = 0;
             break;
         case 0x0C:
             if (call_state >= VIDEO_CALL_STATE_RINGING) {
@@ -691,9 +725,11 @@ static void touch_keys_on_event(uint8_t code)
             } else {
                 ESP_LOGW(TAG, "Hangup ignored: no call in progress");
             }
+            s_diag_press_count = 0;
             break;
         default:
             ESP_LOGW(TAG, "Unhandled touch key code 0x%02X", code);
+            s_diag_press_count = 0;
             break;
     }
 }

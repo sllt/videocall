@@ -36,6 +36,12 @@ typedef enum {
 
 esp_err_t iot_client_report_alarm(iot_alarm_sensor_type_t type);
 
+esp_err_t iot_client_request_open_door(void);
+
+bool iot_client_is_mqtt_connected(void);
+int iot_client_get_network_mode(void);
+int iot_client_get_ice_mode(void);
+
 #ifdef __cplusplus
 }
 #endif

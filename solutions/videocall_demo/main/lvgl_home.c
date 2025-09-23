@@ -19,6 +19,9 @@
 #include "codec_init.h"
 #include "codec_board.h"
 #include "intercom_ui/intercom_ui.h"
+#include "iot_client.h"
+#include "common.h"
+#include "esp_app_desc.h"
 
 static const char *TAG = "LVGL_HOME";
 
@@ -26,7 +29,6 @@ static esp_lcd_panel_handle_t s_panel = NULL;
 static lv_disp_t *s_disp = NULL;
 static lv_disp_draw_buf_t s_draw_buf;
 static lv_color_t *s_buf1 = NULL;
-static lv_color_t *s_buf2 = NULL;
 static int s_hres = 0;
 static int s_vres = 0;
 static esp_timer_handle_t s_tick_timer;
@@ -39,6 +41,10 @@ static lv_obj_t *s_ota_screen = NULL;
 static lv_obj_t *s_ota_label = NULL;
 static SemaphoreHandle_t s_ota_sync_sem = NULL;
 static bool s_ota_mode_active = false;
+static lv_obj_t *s_diag_screen = NULL;
+static lv_obj_t *s_diag_label = NULL;
+static lv_obj_t *s_diag_prev_screen = NULL;
+static bool s_diag_visible = false;
 static void lv_tick_cb(void *arg) { (void)arg; lv_tick_inc(5); }
 #define LV_TICK_PERIOD_US (5000)
 #if CONFIG_IDF_TARGET_ESP32P4
@@ -53,6 +59,9 @@ static void lvgl_home_resume_refresh_locked(void);
 static void ensure_ota_screen_created(void);
 static void ota_screen_async_cb(void *param);
 static void ota_restore_async_cb(void *param);
+static void diag_toggle_async_cb(void *param);
+static void ensure_diag_screen_created(void);
+static void update_diag_content(void);
 
 static void disp_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
 {
@@ -316,4 +325,144 @@ void lvgl_home_exit_ota_mode(void)
     }
 
     s_ota_mode_active = false;
+}
+
+static const char *network_mode_str(int mode)
+{
+    switch (mode) {
+        case 0:
+            return "WiFi";
+        case 1:
+            return "Cellular";
+        default:
+            return "Unknown";
+    }
+}
+
+static const char *ice_mode_str(int mode)
+{
+    switch (mode) {
+        case 0:
+            return "Auto";
+        case 1:
+            return "Relay";
+        case 2:
+            return "Direct";
+        default:
+            return "Unknown";
+    }
+}
+
+static const char *call_state_str(video_call_state_t state)
+{
+    switch (state) {
+        case VIDEO_CALL_STATE_NONE:
+            return "Idle";
+        case VIDEO_CALL_STATE_RINGING:
+            return "Ringing";
+        case VIDEO_CALL_STATE_CONNECTING:
+            return "Connecting";
+        case VIDEO_CALL_STATE_CONNECTED:
+            return "Connected";
+        default:
+            return "Unknown";
+    }
+}
+
+static void ensure_diag_screen_created(void)
+{
+    if (s_diag_screen) {
+        return;
+    }
+    s_diag_screen = lv_obj_create(NULL);
+    if (!s_diag_screen) {
+        ESP_LOGW(TAG, "Failed to create diagnostic screen");
+        return;
+    }
+    lv_obj_set_style_bg_color(s_diag_screen, lv_color_hex(0x102030), 0);
+    lv_obj_set_style_bg_opa(s_diag_screen, LV_OPA_COVER, 0);
+
+    s_diag_label = lv_label_create(s_diag_screen);
+    if (!s_diag_label) {
+        ESP_LOGW(TAG, "Failed to create diagnostic label");
+        return;
+    }
+    lv_label_set_long_mode(s_diag_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(s_diag_label, lv_color_white(), 0);
+    lv_obj_set_width(s_diag_label, s_hres - 40);
+    lv_obj_align(s_diag_label, LV_ALIGN_TOP_LEFT, 20, 20);
+}
+
+static void update_diag_content(void)
+{
+    if (!s_diag_label) {
+        return;
+    }
+    const char *mac = iot_get_unique_mac();
+    bool mqtt_connected = iot_client_is_mqtt_connected();
+    int network_mode = iot_client_get_network_mode();
+    int ice_mode = iot_client_get_ice_mode();
+    int volume = audio_get_volume_percent();
+    bool sound_on = sound_control_is_enabled();
+    video_call_state_t call_state = video_call_get_state();
+    const esp_app_desc_t *desc = esp_app_get_description();
+
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "MAC: %s\n"
+             "MQTT: %s\n"
+             "Network: %s (%d)\n"
+             "ICE: %s (%d)\n"
+             "Volume: %d%%\n"
+             "Sound: %s\n"
+             "Call: %s\n"
+             "Firmware: %s",
+             mac ? mac : "unknown",
+             mqtt_connected ? "Connected" : "Offline",
+             network_mode_str(network_mode), network_mode,
+             ice_mode_str(ice_mode), ice_mode,
+             volume,
+             sound_on ? "On" : "Off",
+             call_state_str(call_state),
+             desc ? desc->version : "unknown");
+    lv_label_set_text(s_diag_label, buf);
+}
+
+static void diag_toggle_async_cb(void *param)
+{
+    (void)param;
+    if (!s_disp) {
+        return;
+    }
+    if (!s_diag_visible) {
+        ensure_diag_screen_created();
+        if (!s_diag_screen) {
+            return;
+        }
+        update_diag_content();
+        s_diag_prev_screen = lv_disp_get_scr_act(s_disp);
+        lv_disp_load_scr(s_diag_screen);
+        s_diag_visible = true;
+    } else {
+        if (s_diag_prev_screen) {
+            lv_disp_load_scr(s_diag_prev_screen);
+        }
+        s_diag_prev_screen = NULL;
+        s_diag_visible = false;
+    }
+}
+
+void lvgl_home_toggle_diag_panel(void)
+{
+    if (!s_disp) {
+        return;
+    }
+    if (lv_async_call(diag_toggle_async_cb, NULL) != LV_RES_OK) {
+        ESP_LOGW(TAG, "Failed to toggle diagnostics screen");
+    }
+}
+
+bool lvgl_home_diag_visible(void)
+{
+    return s_diag_visible;
 }

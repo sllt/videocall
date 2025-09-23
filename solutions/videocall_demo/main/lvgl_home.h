@@ -28,6 +28,9 @@ void lvgl_home_enter_ota_mode(void);
  */
 void lvgl_home_exit_ota_mode(void);
 
+void lvgl_home_toggle_diag_panel(void);
+bool lvgl_home_diag_visible(void);
+
 #ifdef __cplusplus
 }
 #endif
