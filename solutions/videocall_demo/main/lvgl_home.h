@@ -18,7 +18,16 @@ extern "C" {
  */
 esp_err_t lvgl_home_init(void);
 
+/**
+ * @brief Switch to a static OTA screen and pause LVGL refresh.
+ */
+void lvgl_home_enter_ota_mode(void);
+
+/**
+ * @brief Resume LVGL refresh and restore the previous screen.
+ */
+void lvgl_home_exit_ota_mode(void);
+
 #ifdef __cplusplus
 }
 #endif
-

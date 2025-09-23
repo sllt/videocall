@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <time.h>
+#include <inttypes.h>
 
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -25,6 +26,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "common.h"
+#include "lvgl_home.h"
 
 #define TAG "IOT_CLIENT"
 
@@ -96,9 +98,6 @@ typedef struct {
     char version[64];
     char task_id[64];
 } ota_request_t;
-static void handle_ota_upgrade(const char *payload, int payload_len);
-static void send_ota_reply(const char *request_id, int code, const char *message);
-static void ota_download_task(void *arg);
 
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 {
@@ -433,6 +432,7 @@ static void ota_download_task(void *arg)
     esp_https_ota_config_t ota_cfg = {
         .http_config = &http_cfg,
     };
+    lvgl_home_enter_ota_mode();
     ESP_LOGI(TAG, "Starting OTA download: %s", req->url);
     esp_err_t ret = esp_https_ota(&ota_cfg);
     if (ret == ESP_OK) {
@@ -442,6 +442,7 @@ static void ota_download_task(void *arg)
         esp_restart();
     } else {
         ESP_LOGE(TAG, "OTA failed: %s", esp_err_to_name(ret));
+        lvgl_home_exit_ota_mode();
         send_ota_reply(req->request_id, 500, esp_err_to_name(ret));
     }
     free(req);
@@ -631,7 +632,7 @@ static void publish_properties(void)
     cJSON *root = cJSON_CreateObject();
     char id_buf[32];
     uint32_t rand_id = esp_random();
-    snprintf(id_buf, sizeof(id_buf), "%08X", rand_id);
+    snprintf(id_buf, sizeof(id_buf), "%08" PRIX32, rand_id);
     cJSON_AddStringToObject(root, "id", id_buf);
     cJSON_AddStringToObject(root, "version", "1.0");
     cJSON *params = cJSON_CreateObject();

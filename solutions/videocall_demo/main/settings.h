@@ -32,6 +32,11 @@ extern "C" {
 #define BEEPER_GPIO 43
 
 /**
+ * @brief Power hold/control GPIO (set low on boot)
+ */
+#define POWER_CTRL_GPIO 5
+
+/**
  * @brief Message indicator LED GPIO
  */
 #define MESSAGE_LED_GPIO 48
@@ -67,6 +72,13 @@ extern "C" {
  *        User must replace it to a unused GPIO instead (like GPIO27)
  */
 #define VIDEO_CALL_RING_BUTTON  35
+
+/**
+ * @brief Additional physical buttons (active low inputs)
+ */
+#define PHYSICAL_BUTTON_GPIO_0 2
+#define PHYSICAL_BUTTON_GPIO_1 3
+#define PHYSICAL_BUTTON_GPIO_2 4
 
 #ifdef __cplusplus
 }

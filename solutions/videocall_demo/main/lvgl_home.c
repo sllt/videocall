@@ -4,11 +4,13 @@
  */
 
 #include <stdio.h>
+#include <stdbool.h>
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "lvgl.h"
 #include "esp_lcd_panel_ops.h"
 #if CONFIG_IDF_TARGET_ESP32P4
@@ -29,7 +31,16 @@ static int s_hres = 0;
 static int s_vres = 0;
 static esp_timer_handle_t s_tick_timer;
 static SemaphoreHandle_t s_dpi_sem;
+static TaskHandle_t s_lvgl_task = NULL;
+static bool s_lvgl_task_suspended = false;
+static bool s_tick_running = false;
+static lv_obj_t *s_prev_screen = NULL;
+static lv_obj_t *s_ota_screen = NULL;
+static lv_obj_t *s_ota_label = NULL;
+static SemaphoreHandle_t s_ota_sync_sem = NULL;
+static bool s_ota_mode_active = false;
 static void lv_tick_cb(void *arg) { (void)arg; lv_tick_inc(5); }
+#define LV_TICK_PERIOD_US (5000)
 #if CONFIG_IDF_TARGET_ESP32P4
 static bool dpi_color_done_cb(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *edata, void *user_ctx)
 {
@@ -37,6 +48,11 @@ static bool dpi_color_done_cb(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_ev
 }
 #endif
 static void lv_task_fn(void *arg) { (void)arg; while (1) { lv_timer_handler(); vTaskDelay(pdMS_TO_TICKS(20)); } }
+static void lvgl_home_pause_refresh_locked(void);
+static void lvgl_home_resume_refresh_locked(void);
+static void ensure_ota_screen_created(void);
+static void ota_screen_async_cb(void *param);
+static void ota_restore_async_cb(void *param);
 
 static void disp_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
 {
@@ -128,13 +144,176 @@ esp_err_t lvgl_home_init(void)
     // Create tick using esp_timer (5 ms)
     const esp_timer_create_args_t tick_args = { .callback = lv_tick_cb, .name = "lv_tick" };
     ESP_ERROR_CHECK(esp_timer_create(&tick_args, &s_tick_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(s_tick_timer, 5000));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(s_tick_timer, LV_TICK_PERIOD_US));
+    s_tick_running = true;
 
     // DPI callback already registered
 
-    // Start lvgl task
-    xTaskCreate(lv_task_fn, "lv_task", 4096, NULL, 4, NULL);
+    // Start LVGL task
+    if (xTaskCreate(lv_task_fn, "lv_task", 4096, NULL, 4, &s_lvgl_task) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create LVGL task");
+        return ESP_ERR_NO_MEM;
+    }
+    s_lvgl_task_suspended = false;
 
     ESP_LOGI(TAG, "LVGL Home page initialized (%dx%d)", s_hres, s_vres);
     return ESP_OK;
+}
+
+static void lvgl_home_pause_refresh_locked(void)
+{
+    if (s_tick_timer && s_tick_running) {
+        esp_err_t err = esp_timer_stop(s_tick_timer);
+        if (err == ESP_OK) {
+            s_tick_running = false;
+        } else {
+            ESP_LOGW(TAG, "Failed to stop LVGL tick timer: %s", esp_err_to_name(err));
+        }
+    }
+    if (s_lvgl_task && !s_lvgl_task_suspended) {
+        vTaskSuspend(s_lvgl_task);
+        s_lvgl_task_suspended = true;
+    }
+}
+
+static void lvgl_home_resume_refresh_locked(void)
+{
+    if (s_lvgl_task && s_lvgl_task_suspended) {
+        vTaskResume(s_lvgl_task);
+        s_lvgl_task_suspended = false;
+    }
+    if (s_tick_timer && !s_tick_running) {
+        esp_err_t err = esp_timer_start_periodic(s_tick_timer, LV_TICK_PERIOD_US);
+        if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+            s_tick_running = true;
+        } else {
+            ESP_LOGW(TAG, "Failed to restart LVGL tick timer: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+static void ensure_ota_screen_created(void)
+{
+    if (s_ota_screen) {
+        return;
+    }
+
+    s_ota_screen = lv_obj_create(NULL);
+    if (!s_ota_screen) {
+        ESP_LOGW(TAG, "Failed to create OTA screen");
+        return;
+    }
+
+    lv_obj_set_style_bg_color(s_ota_screen, lv_color_hex(0x00111A), 0);
+    lv_obj_set_style_bg_opa(s_ota_screen, LV_OPA_COVER, 0);
+
+    s_ota_label = lv_label_create(s_ota_screen);
+    if (!s_ota_label) {
+        ESP_LOGW(TAG, "Failed to create OTA label");
+        return;
+    }
+
+    lv_label_set_text_static(s_ota_label, "OTA update in progress...\nPlease wait.");
+    lv_obj_set_style_text_color(s_ota_label, lv_color_white(), 0);
+    lv_obj_set_style_text_align(s_ota_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(s_ota_label);
+}
+
+static void ota_screen_async_cb(void *param)
+{
+    SemaphoreHandle_t sem = (SemaphoreHandle_t)param;
+
+    ensure_ota_screen_created();
+    if (!s_disp || !s_ota_screen) {
+        if (sem) {
+            xSemaphoreGive(sem);
+        }
+        return;
+    }
+
+    if (s_prev_screen == NULL) {
+        s_prev_screen = lv_disp_get_scr_act(s_disp);
+    }
+
+    lv_disp_load_scr(s_ota_screen);
+    lv_refr_now(s_disp);
+
+    if (sem) {
+        xSemaphoreGive(sem);
+    }
+}
+
+static void ota_restore_async_cb(void *param)
+{
+    SemaphoreHandle_t sem = (SemaphoreHandle_t)param;
+
+    if (s_disp && s_prev_screen) {
+        lv_disp_load_scr(s_prev_screen);
+        lv_refr_now(s_disp);
+    }
+    s_prev_screen = NULL;
+
+    if (sem) {
+        xSemaphoreGive(sem);
+    }
+}
+
+void lvgl_home_enter_ota_mode(void)
+{
+    if (!s_disp || s_ota_mode_active) {
+        return;
+    }
+
+    if (s_ota_sync_sem == NULL) {
+        s_ota_sync_sem = xSemaphoreCreateBinary();
+        if (s_ota_sync_sem == NULL) {
+            ESP_LOGW(TAG, "Failed to create OTA sync semaphore");
+            return;
+        }
+    }
+
+    xSemaphoreTake(s_ota_sync_sem, 0);
+    if (lv_async_call(ota_screen_async_cb, s_ota_sync_sem) != LV_RES_OK) {
+        ESP_LOGW(TAG, "Failed to schedule OTA screen");
+        return;
+    }
+
+    if (xSemaphoreTake(s_ota_sync_sem, pdMS_TO_TICKS(500)) != pdTRUE) {
+        ESP_LOGW(TAG, "Timeout waiting OTA screen");
+        return;
+    }
+
+    lvgl_home_pause_refresh_locked();
+    s_ota_mode_active = true;
+}
+
+void lvgl_home_exit_ota_mode(void)
+{
+    if (!s_disp || !s_ota_mode_active) {
+        return;
+    }
+
+    lvgl_home_resume_refresh_locked();
+
+    if (s_prev_screen) {
+        if (s_ota_sync_sem == NULL) {
+            s_ota_sync_sem = xSemaphoreCreateBinary();
+            if (s_ota_sync_sem == NULL) {
+                ESP_LOGW(TAG, "Failed to create OTA sync semaphore");
+                s_ota_mode_active = false;
+                return;
+            }
+        }
+
+        xSemaphoreTake(s_ota_sync_sem, 0);
+        if (lv_async_call(ota_restore_async_cb, s_ota_sync_sem) == LV_RES_OK) {
+            if (xSemaphoreTake(s_ota_sync_sem, pdMS_TO_TICKS(500)) != pdTRUE) {
+                ESP_LOGW(TAG, "Timeout restoring LVGL screen");
+            }
+        } else {
+            ESP_LOGW(TAG, "Failed to schedule screen restore");
+        }
+    }
+
+    s_ota_mode_active = false;
 }

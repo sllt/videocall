@@ -15,6 +15,7 @@ set(SRCS
     "screen_brightness.c"
     "iot_client.c"
     "touch_keys.c"
+    "physical_buttons.c"
     "message_led.c"
     "lvgl_home.c"
     "intercom_ui/intercom_ui.c"

@@ -47,6 +47,7 @@
 #include "screen_brightness.h"
 #include "nvs.h"
 #include "iot_client.h"
+#include "physical_buttons.h"
 
 
 static const char *TAG = "Webrtc_Test";
@@ -593,6 +594,21 @@ static void beeper_stop_cb(void *arg)
     gpio_set_level(BEEPER_GPIO, 1);
 }
 
+static esp_err_t power_control_init(void)
+{
+    const gpio_config_t cfg = {
+        .pin_bit_mask = 1ULL << POWER_CTRL_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&cfg), TAG, "Failed to config power GPIO");
+    gpio_set_level(POWER_CTRL_GPIO, 0);
+    ESP_LOGI(TAG, "Power control GPIO %d set LOW", POWER_CTRL_GPIO);
+    return ESP_OK;
+}
+
 static esp_err_t beeper_init(void)
 {
     gpio_config_t cfg = {
@@ -692,6 +708,7 @@ void app_main(void)
     } else {
         ESP_ERROR_CHECK(nvs_ret);
     }
+    ESP_ERROR_CHECK(power_control_init());
     media_lib_add_default_adapter();
     esp_capture_set_thread_scheduler(capture_scheduler);
     media_lib_thread_set_schedule_cb(thread_scheduler);
@@ -715,6 +732,7 @@ void app_main(void)
 
     ESP_ERROR_CHECK(beeper_init());
     ESP_ERROR_CHECK(touch_keys_init(touch_keys_on_event));
+    ESP_ERROR_CHECK(physical_buttons_init());
     ESP_ERROR_CHECK(message_led_init());
     message_led_set_blue();
 
