@@ -96,6 +96,11 @@ bool network_modem_is_connected(void);
 #endif
 
 /**
+ * @brief Get Wi-Fi RSSI (dBm). Returns 0 on success.
+ */
+int network_get_wifi_signal(int *rssi);
+
+/**
  * @brief Get currently active network backend.
  */
 network_backend_t network_get_active_backend(void);

@@ -1043,6 +1043,7 @@ static void handle_service_call(const char *service_id, const char *payload, int
                 s_network_mode = mode;
                 save_property_value(KEY_NETWORK_MODE, s_network_mode);
                 success = true;
+                lvgl_home_update_network_status();
             } else {
                 msg = "backend unsupported";
             }

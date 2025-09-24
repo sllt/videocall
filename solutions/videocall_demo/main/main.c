@@ -406,6 +406,123 @@ static int brightness_cli(int argc, char **argv)
     return 0;
 }
 
+static const char *net_backend_to_string(network_backend_t backend)
+{
+    switch (backend) {
+        case NETWORK_BACKEND_WIFI:
+            return "Wi-Fi";
+        case NETWORK_BACKEND_MODEM:
+            return "4G";
+        case NETWORK_BACKEND_ETHERNET:
+            return "Ethernet";
+        case NETWORK_BACKEND_NONE:
+        default:
+            return "None";
+    }
+}
+
+static int wifi_level_from_rssi(int rssi)
+{
+    if (rssi >= -55) return 4;
+    if (rssi >= -65) return 3;
+    if (rssi >= -75) return 2;
+    if (rssi >= -85) return 1;
+    return 0;
+}
+
+static int modem_level_from_rssi(int rssi)
+{
+    if (rssi >= -70) return 4;
+    if (rssi >= -80) return 3;
+    if (rssi >= -90) return 2;
+    if (rssi >= -105) return 1;
+    return 0;
+}
+
+static int net_icon_cli(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: net_icon <wifi|cell|eth|off|auto> [level 0-4]\n");
+        return 0;
+    }
+
+    const char *type = argv[1];
+    if (strcasecmp(type, "auto") == 0 || strcasecmp(type, "clear") == 0) {
+        lvgl_home_debug_clear_network_icon();
+        printf("Network icon override cleared.\n");
+        return 0;
+    }
+
+    int level = 4;
+    if (argc > 2) {
+        level = atoi(argv[2]);
+    }
+    if (argc > 3) {
+        printf("Extra parameters ignored.\n");
+    }
+
+    esp_err_t err = lvgl_home_debug_set_network_icon(type, level, NULL);
+    if (err != ESP_OK) {
+        printf("Failed to set icon: %s\n", esp_err_to_name(err));
+        return -1;
+    }
+    printf("Network icon override -> %s (level %d)\n", type, level);
+    return 0;
+}
+
+static int net_signal_cli(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    bool connected = network_is_connected();
+    network_backend_t active = network_get_active_backend();
+    network_backend_t preferred = network_get_preferred_backend();
+
+    printf("Connected: %s\n", connected ? "yes" : "no");
+    printf("Active backend: %s\n", net_backend_to_string(active));
+    printf("Preferred backend: %s\n", net_backend_to_string(preferred));
+
+    if (!connected) {
+        return 0;
+    }
+
+    switch (active) {
+        case NETWORK_BACKEND_WIFI:
+        {
+            int rssi = 0;
+            if (network_get_wifi_signal(&rssi) == 0) {
+                int level = wifi_level_from_rssi(rssi);
+                printf("Wi-Fi RSSI: %d dBm (level %d/4)\n", rssi, level);
+            } else {
+                printf("Wi-Fi RSSI: unavailable\n");
+            }
+            break;
+        }
+#ifdef CONFIG_NETWORK_USE_MODEM
+        case NETWORK_BACKEND_MODEM:
+        {
+            int rssi = 0;
+            int ber = 0;
+            if (network_get_modem_signal(&rssi, &ber) == 0) {
+                int level = modem_level_from_rssi(rssi);
+                printf("4G RSSI: %d dBm (level %d/4), BER=%d\n", rssi, level, ber);
+            } else {
+                printf("4G signal: unavailable\n");
+            }
+            break;
+        }
+#endif
+        case NETWORK_BACKEND_ETHERNET:
+            printf("Ethernet link active (no RSSI).\n");
+            break;
+        default:
+            printf("No active backend detected.\n");
+            break;
+    }
+
+    return 0;
+}
+
 static int ek79007_test_cli(int argc, char **argv)
 {
     ESP_LOGI(TAG, "启动EK79007面板测试...");
@@ -532,6 +649,16 @@ static int init_console()
             .command = "wifi_auto",
             .help = "wifi_auto [on|off]\r\n",
             .func = wifi_auto_cli,
+        },
+        {
+            .command = "net_icon",
+            .help = "net_icon <wifi|cell|eth|off|auto> [level]\r\n",
+            .func = net_icon_cli,
+        },
+        {
+            .command = "net_signal",
+            .help = "Show current network signal strength\r\n",
+            .func = net_signal_cli,
         },
         {
             .command = "m",
@@ -665,6 +792,7 @@ static void capture_scheduler(const char *name, esp_capture_thread_schedule_cfg_
 static int network_event_handler(bool connected)
 {
     ESP_LOGI(TAG, "Network event: %s", connected ? "connected" : "disconnected");
+    lvgl_home_update_network_status();
     if (!connected) {
         stop_webrtc();
         iot_client_stop();

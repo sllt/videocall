@@ -10,8 +10,10 @@
 #include <string.h>
 #include <stdint.h>
 #include <sys/param.h>
+#include <limits.h>
 
 #include "esp_event.h"
+#include "esp_err.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
@@ -210,6 +212,38 @@ static wifi_config_t wifi_config = { 0 };
 #ifdef CONFIG_NETWORK_USE_MODEM
 static bool modem_initialized = false;
 static bool modem_connected_flag = false;
+static int modem_cached_rssi_dbm = INT_MIN;
+static int modem_cached_ber = 0;
+static bool modem_signal_valid = false;
+#endif
+
+#ifdef CONFIG_NETWORK_USE_MODEM
+static void modem_cache_update_from_csq(int csq, int ber)
+{
+    if (csq == 99 || csq < 0) {
+        ESP_LOGW(TAG, "CSQ invalid: %d", csq);
+        return;
+    }
+    int dbm = -113 + (csq * 2);
+    modem_cached_rssi_dbm = dbm;
+    modem_cached_ber = ber;
+    modem_signal_valid = true;
+    ESP_LOGI(TAG, "Cached modem signal: CSQ=%d -> %d dBm, BER=%d", csq, dbm, ber);
+}
+
+static void modem_try_poll_signal(const char *reason, bool warn_on_fail)
+{
+    int csq = 0;
+    int ber = 0;
+    esp_err_t err = modem_board_get_signal_quality(&csq, &ber);
+    if (err == ESP_OK && csq != 99) {
+        modem_cache_update_from_csq(csq, ber);
+    } else if (warn_on_fail) {
+        ESP_LOGW(TAG, "Failed to poll modem signal (%s): %s", reason ? reason : "", esp_err_to_name(err));
+    } else {
+        ESP_LOGD(TAG, "Failed to poll modem signal (%s): %s", reason ? reason : "", esp_err_to_name(err));
+    }
+}
 #endif
 
 static void update_connection_state(void)
@@ -407,6 +441,10 @@ static void modem_event_handler(void *arg, esp_event_base_t event_base,
     (void)event_data;
     ESP_LOGI(TAG, "Modem event id=%ld", (long)event_id);
     switch (event_id) {
+        case MODEM_EVENT_DTE_CONN:
+        case MODEM_EVENT_SIMCARD_CONN:
+            modem_try_poll_signal("event", false);
+            break;
         case MODEM_EVENT_NET_CONN:
             ESP_LOGI(TAG, "Modem PPP connected");
             modem_connected_flag = true;
@@ -416,6 +454,7 @@ static void modem_event_handler(void *arg, esp_event_base_t event_base,
             ESP_LOGW(TAG, "Modem PPP disconnected");
             modem_connected_flag = false;
             update_connection_state();
+            modem_try_poll_signal("ppp-down", false);
             break;
         default:
             break;
@@ -441,6 +480,7 @@ static esp_err_t modem_backend_init(void)
 #endif
     modem_initialized = true;
     modem_board_ppp_auto_connect(true);
+    modem_try_poll_signal("init", false);
     update_connection_state();
     return ESP_OK;
 }
@@ -518,6 +558,27 @@ bool network_get_auto_connect(void)
     return s_auto_connect;
 }
 
+int network_get_wifi_signal(int *rssi)
+{
+#if defined(CONFIG_NETWORK_USE_ETHERNET) && !defined(CONFIG_NETWORK_USE_MODEM)
+    (void)rssi;
+    return -1;
+#else
+    if (!wifi_initialized || !wifi_connected_flag) {
+        return -1;
+    }
+    wifi_ap_record_t ap = { 0 };
+    esp_err_t err = esp_wifi_sta_get_ap_info(&ap);
+    if (err != ESP_OK) {
+        return -1;
+    }
+    if (rssi) {
+        *rssi = ap.rssi;
+    }
+    return 0;
+#endif
+}
+
 network_backend_t network_get_active_backend(void)
 {
     return active_backend;
@@ -561,19 +622,36 @@ int network_set_preferred_backend(network_backend_t backend)
 int network_get_modem_signal(int *rssi, int *ber)
 {
     if (!modem_initialized) {
+        ESP_LOGW(TAG, "Modem signal requested but modem not initialized");
         return -1;
     }
-    int local_rssi = 0;
-    int local_ber = 0;
-    if (modem_board_get_signal_quality(&local_rssi, &local_ber) != ESP_OK) {
+
+    if (!modem_connected_flag) {
+        int local_csq = 0;
+        int local_ber = 0;
+        if (modem_board_get_signal_quality(&local_csq, &local_ber) == ESP_OK) {
+            modem_cache_update_from_csq(local_csq, local_ber);
+        } else {
+            ESP_LOGW(TAG, "Failed to query modem signal (no PPP)");
+        }
+    } else {
+        if (!modem_signal_valid) {
+            modem_try_poll_signal("cached", false);
+        }
+    }
+
+    if (!modem_signal_valid) {
+        ESP_LOGW(TAG, "Modem signal not available yet");
         return -1;
     }
+
     if (rssi) {
-        *rssi = local_rssi;
+        *rssi = modem_cached_rssi_dbm;
     }
     if (ber) {
-        *ber = local_ber;
+        *ber = modem_cached_ber;
     }
+    ESP_LOGI(TAG, "Returning modem signal: %d dBm, BER=%d", modem_cached_rssi_dbm, modem_cached_ber);
     return 0;
 }
 

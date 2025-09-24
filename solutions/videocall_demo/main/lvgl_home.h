@@ -31,6 +31,15 @@ void lvgl_home_exit_ota_mode(void);
 void lvgl_home_toggle_diag_panel(void);
 bool lvgl_home_diag_visible(void);
 
+/**
+ * @brief Schedule an update of the network status indicator.
+ */
+void lvgl_home_update_network_status(void);
+
+esp_err_t lvgl_home_debug_set_network_icon(const char *type, int level, const char *label);
+void lvgl_home_debug_clear_network_icon(void);
+
+
 #ifdef __cplusplus
 }
 #endif

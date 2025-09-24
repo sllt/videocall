@@ -5,6 +5,8 @@
 
 #include <stdio.h>
 #include <stdbool.h>
+#include <string.h>
+#include <strings.h>
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_timer.h"
@@ -22,7 +24,21 @@
 #include "iot_client.h"
 #include "common.h"
 #include "network.h"
+#include "lvgl_home.h"
 #include "esp_app_desc.h"
+
+LV_IMG_DECLARE(wifi_0);
+LV_IMG_DECLARE(wifi_1);
+LV_IMG_DECLARE(wifi_2);
+LV_IMG_DECLARE(wifi_3);
+LV_IMG_DECLARE(wifi_4);
+LV_IMG_DECLARE(cell_0);
+LV_IMG_DECLARE(cell_1);
+LV_IMG_DECLARE(cell_2);
+LV_IMG_DECLARE(cell_3);
+LV_IMG_DECLARE(cell_4);
+LV_IMG_DECLARE(net_eth);
+LV_FONT_DECLARE(esp_brookesia_font_chinese_16);
 
 static const char *TAG = "LVGL_HOME";
 
@@ -46,6 +62,17 @@ static lv_obj_t *s_diag_screen = NULL;
 static lv_obj_t *s_diag_label = NULL;
 static lv_obj_t *s_diag_prev_screen = NULL;
 static bool s_diag_visible = false;
+static lv_obj_t *s_net_container = NULL;
+static lv_obj_t *s_net_icon = NULL;
+static lv_timer_t *s_net_timer = NULL;
+static network_backend_t s_last_backend = NETWORK_BACKEND_NONE;
+static int s_last_signal_level = -1;
+static bool s_last_connected = false;
+static bool s_debug_override = false;
+static network_backend_t s_debug_backend = NETWORK_BACKEND_NONE;
+static int s_debug_level = 0;
+static const lv_img_dsc_t *s_wifi_icons[] = { &wifi_0, &wifi_1, &wifi_2, &wifi_3, &wifi_4 };
+static const lv_img_dsc_t *s_cell_icons[] = { &cell_0, &cell_1, &cell_2, &cell_3, &cell_4 };
 static void lv_tick_cb(void *arg) { (void)arg; lv_tick_inc(5); }
 #define LV_TICK_PERIOD_US (5000)
 #if CONFIG_IDF_TARGET_ESP32P4
@@ -63,6 +90,10 @@ static void ota_restore_async_cb(void *param);
 static void diag_toggle_async_cb(void *param);
 static void ensure_diag_screen_created(void);
 static void update_diag_content(void);
+static void ensure_status_widgets(void);
+static void update_network_status_internal(void);
+static void update_network_status_async(void *param);
+static void network_status_timer_cb(lv_timer_t *timer);
 
 static void disp_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
 {
@@ -167,6 +198,7 @@ esp_err_t lvgl_home_init(void)
     s_lvgl_task_suspended = false;
 
     ESP_LOGI(TAG, "LVGL Home page initialized (%dx%d)", s_hres, s_vres);
+    lvgl_home_update_network_status();
     return ESP_OK;
 }
 
@@ -468,6 +500,286 @@ static void update_diag_content(void)
              call_state_str(call_state),
              desc ? desc->version : "unknown");
     lv_label_set_text(s_diag_label, buf);
+}
+
+static int wifi_signal_to_level(int rssi)
+{
+    if (rssi >= -55) {
+        return 4;
+    }
+    if (rssi >= -65) {
+        return 3;
+    }
+    if (rssi >= -75) {
+        return 2;
+    }
+    if (rssi >= -85) {
+        return 1;
+    }
+    return 0;
+}
+
+static int modem_signal_to_level(int rssi_dbm)
+{
+    if (rssi_dbm >= -70) {
+        return 4;
+    }
+    if (rssi_dbm >= -80) {
+        return 3;
+    }
+    if (rssi_dbm >= -90) {
+        return 2;
+    }
+    if (rssi_dbm >= -105) {
+        return 1;
+    }
+    return 0;
+}
+
+static void ensure_status_widgets(void)
+{
+    if (!s_disp) {
+        return;
+    }
+    if (s_net_container && s_net_icon) {
+        return;
+    }
+
+    lv_obj_t *layer = lv_layer_top();
+    if (!layer) {
+        return;
+    }
+
+    if (!s_net_container) {
+        s_net_container = lv_obj_create(layer);
+        lv_obj_remove_style_all(s_net_container);
+        lv_obj_set_style_bg_opa(s_net_container, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(s_net_container, 0, 0);
+        lv_obj_set_style_pad_all(s_net_container, 0, 0);
+        lv_obj_set_size(s_net_container, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(s_net_container, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(s_net_container, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_align(s_net_container, LV_ALIGN_TOP_RIGHT, -12, 10);
+        lv_obj_add_flag(s_net_container, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    if (!s_net_icon) {
+        s_net_icon = lv_img_create(s_net_container);
+        lv_img_set_src(s_net_icon, s_wifi_icons[0]);
+#if LV_IMG_TRANSFORM_SUPPORT
+        lv_img_set_zoom(s_net_icon, 192);
+#endif
+    }
+
+    if (!s_net_timer) {
+        s_net_timer = lv_timer_create(network_status_timer_cb, 5000, NULL);
+        if (s_net_timer) {
+            lv_timer_ready(s_net_timer);
+        }
+    }
+}
+
+static void update_network_status_internal(void)
+{
+    if (!s_disp) {
+        return;
+    }
+    ensure_status_widgets();
+    if (!s_net_container || !s_net_icon) {
+        return;
+    }
+
+    if (s_debug_override) {
+        network_backend_t backend = s_debug_backend;
+        int level = s_debug_level;
+
+        if (backend == NETWORK_BACKEND_ETHERNET) {
+            level = 4;
+        } else {
+            if (level < 0) level = 0;
+            if (level > 4) level = 4;
+        }
+
+        if (backend == NETWORK_BACKEND_NONE) {
+            lv_img_set_src(s_net_icon, s_wifi_icons[0]);
+            lv_obj_add_flag(s_net_container, LV_OBJ_FLAG_HIDDEN);
+            s_last_connected = false;
+            s_last_backend = NETWORK_BACKEND_NONE;
+            s_last_signal_level = -1;
+            return;
+        }
+
+        const lv_img_dsc_t *icon = NULL;
+        switch (backend) {
+            case NETWORK_BACKEND_WIFI:
+                icon = s_wifi_icons[level];
+                break;
+#ifdef CONFIG_NETWORK_USE_MODEM
+            case NETWORK_BACKEND_MODEM:
+                icon = s_cell_icons[level];
+                break;
+#endif
+            case NETWORK_BACKEND_ETHERNET:
+                icon = &net_eth;
+                break;
+            default:
+                break;
+        }
+        if (icon) {
+            lv_img_set_src(s_net_icon, icon);
+        }
+        lv_obj_clear_flag(s_net_container, LV_OBJ_FLAG_HIDDEN);
+        s_last_connected = true;
+        s_last_backend = backend;
+        s_last_signal_level = level;
+        return;
+    }
+
+    bool connected = network_is_connected();
+    network_backend_t backend = network_get_active_backend();
+    if (!connected || backend == NETWORK_BACKEND_NONE) {
+        lv_img_set_src(s_net_icon, s_wifi_icons[0]);
+        lv_obj_add_flag(s_net_container, LV_OBJ_FLAG_HIDDEN);
+        s_last_connected = false;
+        s_last_backend = NETWORK_BACKEND_NONE;
+        s_last_signal_level = -1;
+        return;
+    }
+
+    lv_obj_clear_flag(s_net_container, LV_OBJ_FLAG_HIDDEN);
+    int level = 0;
+
+    switch (backend) {
+#ifdef CONFIG_NETWORK_USE_MODEM
+        case NETWORK_BACKEND_MODEM: {
+            int modem_rssi = -120;
+            int modem_ber = 0;
+            if (network_get_modem_signal(&modem_rssi, &modem_ber) != 0) {
+                ESP_LOGW(TAG, "Modem RSSI unavailable");
+            }
+            level = modem_signal_to_level(modem_rssi);
+            if (level < 0) level = 0;
+            if (level > 4) level = 4;
+            lv_img_set_src(s_net_icon, s_cell_icons[level]);
+            break;
+        }
+#endif
+        case NETWORK_BACKEND_WIFI: {
+            int rssi = -127;
+            if (network_get_wifi_signal(&rssi) != 0) {
+                ESP_LOGW(TAG, "Wi-Fi RSSI unavailable");
+            }
+            level = wifi_signal_to_level(rssi);
+            if (level < 0) level = 0;
+            if (level > 4) level = 4;
+            lv_img_set_src(s_net_icon, s_wifi_icons[level]);
+            break;
+        }
+        case NETWORK_BACKEND_ETHERNET:
+            level = 4;
+            lv_img_set_src(s_net_icon, &net_eth);
+            break;
+        default:
+            lv_img_set_src(s_net_icon, s_wifi_icons[0]);
+            lv_obj_add_flag(s_net_container, LV_OBJ_FLAG_HIDDEN);
+            s_last_connected = false;
+            s_last_backend = NETWORK_BACKEND_NONE;
+            s_last_signal_level = -1;
+            return;
+    }
+
+    s_last_connected = true;
+    s_last_backend = backend;
+    s_last_signal_level = level;
+}
+
+
+static void network_status_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    update_network_status_internal();
+}
+
+static void update_network_status_async(void *param)
+{
+    (void)param;
+    update_network_status_internal();
+}
+
+void lvgl_home_update_network_status(void)
+{
+    if (!s_disp) {
+        return;
+    }
+    if (lv_async_call(update_network_status_async, NULL) != LV_RES_OK) {
+        ESP_LOGW(TAG, "Failed to schedule network status update");
+    }
+}
+
+static bool parse_backend_type(const char *type, network_backend_t *backend)
+{
+    if (!type || !backend) {
+        return false;
+    }
+    if (strcasecmp(type, "wifi") == 0 || strcasecmp(type, "wlan") == 0) {
+        *backend = NETWORK_BACKEND_WIFI;
+        return true;
+    }
+#ifdef CONFIG_NETWORK_USE_MODEM
+    if (strcasecmp(type, "cell") == 0 || strcasecmp(type, "4g") == 0 || strcasecmp(type, "lte") == 0) {
+        *backend = NETWORK_BACKEND_MODEM;
+        return true;
+    }
+#endif
+    if (strcasecmp(type, "eth") == 0 || strcasecmp(type, "ethernet") == 0 || strcasecmp(type, "wired") == 0) {
+        *backend = NETWORK_BACKEND_ETHERNET;
+        return true;
+    }
+    if (strcasecmp(type, "off") == 0 || strcasecmp(type, "offline") == 0) {
+        *backend = NETWORK_BACKEND_NONE;
+        return true;
+    }
+    return false;
+}
+
+esp_err_t lvgl_home_debug_set_network_icon(const char *type, int level, const char *label)
+{
+    (void)label;
+    network_backend_t backend = NETWORK_BACKEND_NONE;
+    if (!parse_backend_type(type, &backend)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (backend == NETWORK_BACKEND_NONE || backend == NETWORK_BACKEND_ETHERNET) {
+        level = backend == NETWORK_BACKEND_ETHERNET ? 4 : 0;
+    } else {
+        if (level < 0) {
+            level = 0;
+        } else if (level > 4) {
+            level = 4;
+        }
+    }
+
+    if (label && label[0]) {
+        ESP_LOGW(TAG, "net_icon label ignored");
+    }
+
+    s_debug_backend = backend;
+    s_debug_level = level;
+    s_debug_override = true;
+    lvgl_home_update_network_status();
+    return ESP_OK;
+}
+
+void lvgl_home_debug_clear_network_icon(void)
+{
+    if (!s_debug_override) {
+        return;
+    }
+    s_debug_override = false;
+    s_debug_backend = NETWORK_BACKEND_NONE;
+    s_debug_level = 0;
+    lvgl_home_update_network_status();
 }
 
 static void diag_toggle_async_cb(void *param)
