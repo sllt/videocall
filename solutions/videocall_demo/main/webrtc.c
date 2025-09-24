@@ -172,10 +172,12 @@ static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
         video_call_change_state(VIDEO_CALL_STATE_CONNECTED);
     } else if (event->type == ESP_WEBRTC_EVENT_CONNECT_FAILED) {
         video_call_change_state(VIDEO_CALL_STATE_NONE);
+        stop_webrtc();
     } else if (event->type == ESP_WEBRTC_EVENT_DISCONNECTED) {
         if (video_call_state == VIDEO_CALL_STATE_CONNECTED) {
             video_call_change_state(VIDEO_CALL_STATE_NONE);
         }
+        stop_webrtc();
     }
     return 0;
 }
@@ -204,16 +206,20 @@ void key_pressed(void)
 
 static void webrtc_reject_call(void)
 {
+    bool had_webrtc = (webrtc != NULL);
+
     if (video_call_state == VIDEO_CALL_STATE_CONNECTED) {
         ESP_LOGI(TAG, "Hang off now");
         SEND_CMD(webrtc, VIDEO_CALL_CALL_DENIED_CMD);
-        esp_webrtc_enable_peer_connection(webrtc, false);
         video_call_change_state(VIDEO_CALL_STATE_NONE);
     } else if (video_call_state >= VIDEO_CALL_STATE_RINGING) {
         ESP_LOGI(TAG, "Reject call in state %d", video_call_state);
         SEND_CMD(webrtc, VIDEO_CALL_CALL_DENIED_CMD);
-        esp_webrtc_enable_peer_connection(webrtc, false);
         video_call_change_state(VIDEO_CALL_STATE_NONE);
+    }
+
+    if (had_webrtc) {
+        stop_webrtc();
     }
 }
 
@@ -291,8 +297,7 @@ int start_webrtc(char *url)
         return -1;
     }
     if (webrtc) {
-        esp_webrtc_close(webrtc);
-        webrtc = NULL;
+        stop_webrtc();
     }
     monitor_key = true;
     media_lib_thread_handle_t key_thread;
