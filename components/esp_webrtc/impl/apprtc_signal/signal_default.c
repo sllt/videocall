@@ -424,7 +424,8 @@ int create_wss(wss_sig_t *sg)
         .crt_bundle_attach = esp_crt_bundle_attach,
 #endif
         // .keep_alive_enable = true,
-        .reconnect_timeout_ms = 60 * 1000,
+        .reconnect_timeout_ms = 3000,
+        .disable_auto_reconnect = true,
         // .ping_interval_sec = 30,
         .network_timeout_ms = 10000,
         // .keep_alive_interval = 60,

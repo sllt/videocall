@@ -199,7 +199,7 @@ void key_pressed(void)
         // Deny call
         ESP_LOGI(TAG, "Hang off now");
         SEND_CMD(webrtc, VIDEO_CALL_CALL_DENIED_CMD);
-        esp_webrtc_enable_peer_connection(webrtc, false);
+        stop_webrtc();
         video_call_change_state(VIDEO_CALL_STATE_NONE);
     }
 }
@@ -211,15 +211,13 @@ static void webrtc_reject_call(void)
     if (video_call_state == VIDEO_CALL_STATE_CONNECTED) {
         ESP_LOGI(TAG, "Hang off now");
         SEND_CMD(webrtc, VIDEO_CALL_CALL_DENIED_CMD);
+        stop_webrtc();
         video_call_change_state(VIDEO_CALL_STATE_NONE);
     } else if (video_call_state >= VIDEO_CALL_STATE_RINGING) {
         ESP_LOGI(TAG, "Reject call in state %d", video_call_state);
         SEND_CMD(webrtc, VIDEO_CALL_CALL_DENIED_CMD);
-        video_call_change_state(VIDEO_CALL_STATE_NONE);
-    }
-
-    if (had_webrtc) {
         stop_webrtc();
+        video_call_change_state(VIDEO_CALL_STATE_NONE);
     }
 }
 
