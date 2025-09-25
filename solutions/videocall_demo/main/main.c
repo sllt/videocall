@@ -254,6 +254,16 @@ static int join_room(int argc, char **argv)
         ESP_LOGW(TAG, "Time not synchronized yet, but proceeding with room join");
     }
     const char *room_id = room_args.room_id->sval[0];
+    stop_webrtc();
+    int waited = 0;
+    while (webrtc_is_closing() && waited < 5000) {
+        media_lib_thread_sleep(10);
+        waited += 10;
+    }
+    if (webrtc_is_closing()) {
+        ESP_LOGW(TAG, "Previous WebRTC session still closing, join aborted");
+        return 1;
+    }
     snprintf(room_url, sizeof(room_url), "https://webrtc.uu-shequ.com/join/%s", room_id);
     ESP_LOGI(TAG, "Start to join in room %s", room_id);
     start_webrtc(room_url);

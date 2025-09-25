@@ -58,6 +58,7 @@ static esp_webrtc_handle_t webrtc;
 static bool                video_call_initiator;
 static video_call_state_t  video_call_state;
 static bool                monitor_key;
+static volatile bool       webrtc_closing;
 
 static const char *DEFAULT_VISITOR_NAME = "访客来访";
 static const char *DEFAULT_PEER_NAME    = "对端终端";
@@ -206,8 +207,6 @@ void key_pressed(void)
 
 static void webrtc_reject_call(void)
 {
-    bool had_webrtc = (webrtc != NULL);
-
     if (video_call_state == VIDEO_CALL_STATE_CONNECTED) {
         ESP_LOGI(TAG, "Hang off now");
         SEND_CMD(webrtc, VIDEO_CALL_CALL_DENIED_CMD);
@@ -378,16 +377,42 @@ void query_webrtc(void)
     }
 }
 
-int stop_webrtc(void)
+static void webrtc_close_thread(void *arg)
 {
-    if (webrtc) {
-        monitor_key = false;
-        esp_webrtc_handle_t handle = webrtc;
-        webrtc = NULL;
+    esp_webrtc_handle_t handle = (esp_webrtc_handle_t)arg;
+    if (handle) {
         ESP_LOGI(TAG, "Start to close webrtc %p", handle);
         esp_webrtc_close(handle);
     }
+    webrtc_closing = false;
+    media_lib_thread_destroy(NULL);
+}
+
+int stop_webrtc(void)
+{
+    if (!webrtc && !webrtc_closing) {
+        return 0;
+    }
+    if (webrtc && !webrtc_closing) {
+        monitor_key = false;
+        esp_webrtc_handle_t handle = webrtc;
+        webrtc = NULL;
+        webrtc_closing = true;
+        if (media_lib_thread_create_from_scheduler(NULL, "webrtc_close", webrtc_close_thread, handle) != 0) {
+            ESP_LOGW(TAG, "Failed to create close thread, closing inline");
+            webrtc_closing = false;
+            webrtc = handle;
+            ESP_LOGI(TAG, "Start to close webrtc %p", handle);
+            esp_webrtc_close(handle);
+            webrtc = NULL;
+        }
+    }
     return 0;
+}
+
+bool webrtc_is_closing(void)
+{
+    return webrtc_closing;
 }
 
 video_call_state_t video_call_get_state(void)

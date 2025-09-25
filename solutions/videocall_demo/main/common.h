@@ -113,6 +113,7 @@ esp_err_t sound_control_set_enabled(bool enable);
  *      - Others  Fail to stop
  */
 int stop_webrtc(void);
+bool webrtc_is_closing(void);
 
 void webrtc_ui_answer(void *ctx);
 void webrtc_ui_hangup(void *ctx);
