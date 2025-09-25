@@ -64,7 +64,8 @@ static bool s_sound_loaded = false;
 static uint32_t s_diag_press_count = 0;
 static int64_t s_diag_last_press_time = 0;
 
-#define BACKLIGHT_IDLE_TIMEOUT_MS 0
+/* Idle timeout (ms) before the LCD backlight re-enters sleep */
+#define BACKLIGHT_IDLE_TIMEOUT_MS 15000
 
 #define DIAG_TRIGGER_COUNT 5
 #define DIAG_TRIGGER_TIMEOUT_MS 2000
@@ -73,6 +74,10 @@ static TimerHandle_t s_backlight_timer = NULL;
 static uint8_t s_user_brightness = 100;
 static bool s_backlight_dim_paused = false;
 static bool s_backlight_dimmed = false;
+static bool s_backlight_sleeping = false;
+
+static void backlight_enter_sleep(bool from_timer);
+static void backlight_wake(void);
 
 static void backlight_timer_cb(TimerHandle_t timer)
 {
@@ -83,16 +88,13 @@ static void backlight_timer_cb(TimerHandle_t timer)
     if (s_backlight_dim_paused) {
         return;
     }
-    ESP_LOGI(TAG, "Backlight idle timeout, turning off");
-    s_backlight_dimmed = true;
-    if (screen_brightness_set(0) != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to turn off backlight");
-    }
+    ESP_LOGI(TAG, "Backlight idle timeout, entering sleep");
+    backlight_enter_sleep(true);
 }
 
 static void backlight_schedule_dim(void)
 {
-    if (BACKLIGHT_IDLE_TIMEOUT_MS == 0 || !s_backlight_timer || s_backlight_dim_paused) {
+    if (BACKLIGHT_IDLE_TIMEOUT_MS == 0 || !s_backlight_timer || s_backlight_dim_paused || s_backlight_sleeping) {
         return;
     }
     xTimerReset(s_backlight_timer, 0);
@@ -100,32 +102,31 @@ static void backlight_schedule_dim(void)
 
 static esp_err_t backlight_set_level(uint8_t percent, bool store_user_level)
 {
+    if (store_user_level) {
+        s_user_brightness = percent;
+    }
+    if (percent == 0) {
+        backlight_enter_sleep(false);
+        return ESP_OK;
+    }
+
     esp_err_t err = screen_brightness_set(percent);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to set brightness: %s", esp_err_to_name(err));
         return err;
     }
-    if (store_user_level) {
-        if (percent == 0 && BACKLIGHT_IDLE_TIMEOUT_MS == 0) {
-            percent = 100;
-            screen_brightness_set(percent);
-        }
-        s_user_brightness = percent;
-    }
-    if (percent > 0 && BACKLIGHT_IDLE_TIMEOUT_MS > 0) {
-        s_backlight_dimmed = false;
-        backlight_schedule_dim();
-    } else if (percent == 0 && BACKLIGHT_IDLE_TIMEOUT_MS > 0) {
-        s_backlight_dimmed = !store_user_level;
-        if (s_backlight_timer) {
-            xTimerStop(s_backlight_timer, 0);
-        }
-    }
+    s_backlight_sleeping = false;
+    s_backlight_dimmed = false;
+    backlight_schedule_dim();
     return err;
 }
 
 static void backlight_on_activity_internal(void)
 {
+    if (s_backlight_sleeping) {
+        backlight_wake();
+        return;
+    }
     if (s_backlight_dimmed && s_user_brightness > 0) {
         ESP_LOGI(TAG, "Restoring backlight to %u%%", s_user_brightness);
         if (screen_brightness_set(s_user_brightness) != ESP_OK) {
@@ -160,6 +161,37 @@ static void backlight_pause_dim(bool pause)
 void app_backlight_pause_dim(bool pause)
 {
     backlight_pause_dim(pause);
+}
+
+static void backlight_enter_sleep(bool from_timer)
+{
+    if (s_backlight_sleeping) {
+        return;
+    }
+    if (screen_brightness_set(0) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to enter backlight sleep");
+        return;
+    }
+    if (!from_timer && s_backlight_timer) {
+        xTimerStop(s_backlight_timer, 0);
+    }
+    s_backlight_dimmed = true;
+    s_backlight_sleeping = true;
+}
+
+static void backlight_wake(void)
+{
+    uint8_t target = s_user_brightness;
+    if (target == 0) {
+        target = 100;
+    }
+    if (screen_brightness_set(target) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to wake backlight");
+        return;
+    }
+    s_backlight_sleeping = false;
+    s_backlight_dimmed = false;
+    backlight_schedule_dim();
 }
 
 static struct {
@@ -808,13 +840,9 @@ static int network_event_handler(bool connected)
         iot_client_stop();
         return 0;
     }
-    if (BACKLIGHT_IDLE_TIMEOUT_MS == 0) {
-        if (s_user_brightness == 0) {
-            s_user_brightness = 100;
-            screen_brightness_set(s_user_brightness);
-        }
+    if (!s_backlight_sleeping) {
+        app_backlight_user_activity();
     }
-    app_backlight_user_activity();
 
     static bool sntp_started = false;
     if (!sntp_started) {
@@ -1028,7 +1056,7 @@ void app_main(void)
             ESP_LOGE(TAG, "Failed to create backlight timer");
         }
     }
-    app_backlight_user_activity();
+    backlight_enter_sleep(false);
 
     av_render_lvgl_set_parent(intercom_ui_get_video_layer());
     intercom_ui_set_video_active(false);
