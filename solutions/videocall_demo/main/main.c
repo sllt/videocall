@@ -102,6 +102,9 @@ static void backlight_schedule_dim(void)
 
 static esp_err_t backlight_set_level(uint8_t percent, bool store_user_level)
 {
+    if (percent > 100) {
+        percent = 100;
+    }
     if (store_user_level) {
         s_user_brightness = percent;
     }
@@ -110,12 +113,19 @@ static esp_err_t backlight_set_level(uint8_t percent, bool store_user_level)
         return ESP_OK;
     }
 
+    if (s_backlight_sleeping) {
+        if (!store_user_level) {
+            s_user_brightness = percent;
+        }
+        backlight_wake();
+        return ESP_OK;
+    }
+
     esp_err_t err = screen_brightness_set(percent);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to set brightness: %s", esp_err_to_name(err));
         return err;
     }
-    s_backlight_sleeping = false;
     s_backlight_dimmed = false;
     backlight_schedule_dim();
     return err;
@@ -123,6 +133,8 @@ static esp_err_t backlight_set_level(uint8_t percent, bool store_user_level)
 
 static void backlight_on_activity_internal(void)
 {
+    ESP_LOGI(TAG, "Backlight internal activity (sleeping=%d, dimmed=%d, user=%u)",
+             s_backlight_sleeping, s_backlight_dimmed, (unsigned)s_user_brightness);
     if (s_backlight_sleeping) {
         backlight_wake();
         return;
@@ -140,6 +152,8 @@ static void backlight_on_activity_internal(void)
 
 void app_backlight_user_activity(void)
 {
+    ESP_LOGI(TAG, "Backlight activity trigger (sleeping=%d, dimmed=%d, user=%u)",
+             s_backlight_sleeping, s_backlight_dimmed, (unsigned)s_user_brightness);
     backlight_on_activity_internal();
 }
 
@@ -168,6 +182,7 @@ static void backlight_enter_sleep(bool from_timer)
     if (s_backlight_sleeping) {
         return;
     }
+    ESP_LOGI(TAG, "Backlight enter sleep (from_timer=%d)", from_timer);
     if (screen_brightness_set(0) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to enter backlight sleep");
         return;
@@ -185,10 +200,12 @@ static void backlight_wake(void)
     if (target == 0) {
         target = 100;
     }
+    ESP_LOGI(TAG, "Backlight wake -> %u%%", (unsigned)target);
     if (screen_brightness_set(target) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to wake backlight");
         return;
     }
+    s_user_brightness = target;
     s_backlight_sleeping = false;
     s_backlight_dimmed = false;
     backlight_schedule_dim();
@@ -443,6 +460,9 @@ static int brightness_cli(int argc, char **argv)
     }
     if (backlight_set_level((uint8_t)value, true) != ESP_OK) {
         return -1;
+    }
+    if (value > 0) {
+        app_backlight_user_activity();
     }
     ESP_LOGI(TAG, "屏幕亮度已设置为 %ld%%", value);
     return 0;

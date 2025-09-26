@@ -1,6 +1,8 @@
 #include "physical_buttons.h"
 
 #include <stdbool.h>
+#include <stdint.h>
+#include <inttypes.h>
 #include <string.h>
 
 #include "driver/gpio.h"
@@ -16,10 +18,18 @@
 
 #include "settings.h"
 
+extern const uint8_t pair_success_start[] asm("_binary_pair_success_aac_start");
+extern const uint8_t pair_success_end[] asm("_binary_pair_success_aac_end");
+
 #define BUTTON_POLL_PERIOD_MS 20
 #define BUTTON_DEBOUNCE_COUNT 3
 #define FACTORY_RESET_HOLD_MS 5000
 #define FACTORY_RESET_BUTTON_INDEX 0
+
+#define PAIRING_BUTTON_INDEX 2
+#define PAIRING_HOLD_MIN_MS 2000
+#define PAIRING_HOLD_MAX_MS 8000
+#define PAIRING_SESSION_TIMEOUT_MS 10000
 
 static const char *TAG = "PHYS_BUTTONS";
 
@@ -50,6 +60,18 @@ static const char *s_button_labels[] = {
 
 #define BUTTON_COUNT (sizeof(s_button_pins) / sizeof(s_button_pins[0]))
 
+static void play_pair_success_sound(void);
+
+static void pairing_start(TickType_t now);
+static void pairing_success(const char *source);
+static void pairing_cancel(const char *reason);
+static void pairing_process(TickType_t now, bool button_pressed, TickType_t press_tick);
+
+static bool s_pairing_active = false;
+static bool s_pairing_ignore_button = false;
+static TickType_t s_pairing_started_ticks = 0;
+static TickType_t s_pairing_deadline_ticks = 0;
+
 static TaskHandle_t s_button_task = NULL;
 static void trigger_factory_reset(void);
 
@@ -61,6 +83,87 @@ static uint8_t read_button_mask(void)
         mask |= (level & 0x1) << i;
     }
     return mask;
+}
+
+static void play_pair_success_sound(void)
+{
+    const int size = pair_success_end - pair_success_start;
+    if (size <= 0) {
+        ESP_LOGW(TAG, "Pair success sound asset invalid");
+        return;
+    }
+    if (!sound_control_is_enabled()) {
+        ESP_LOGI(TAG, "Sound disabled, skip pair success tone");
+        return;
+    }
+    ESP_LOGI(TAG, "Playing 315 pair success tone");
+    play_music(pair_success_start, size, 0);
+}
+
+static void pairing_start(TickType_t now)
+{
+    if (s_pairing_active) {
+        return;
+    }
+    s_pairing_active = true;
+    s_pairing_ignore_button = true;
+    s_pairing_started_ticks = now;
+    s_pairing_deadline_ticks = now + pdMS_TO_TICKS(PAIRING_SESSION_TIMEOUT_MS);
+    ESP_LOGI(TAG, "315 pairing mode started");
+}
+
+static void pairing_success(const char *source)
+{
+    if (!s_pairing_active) {
+        return;
+    }
+    TickType_t now = xTaskGetTickCount();
+    uint32_t elapsed_ms = s_pairing_started_ticks ? (uint32_t)((now - s_pairing_started_ticks) * portTICK_PERIOD_MS) : 0;
+    ESP_LOGI(TAG, "315 pairing success via %s (elapsed %" PRIu32 "ms)", source ? source : "unknown", elapsed_ms);
+    play_pair_success_sound();
+    app_backlight_user_activity();
+    s_pairing_active = false;
+    s_pairing_ignore_button = false;
+    s_pairing_started_ticks = 0;
+    s_pairing_deadline_ticks = 0;
+}
+
+static void pairing_cancel(const char *reason)
+{
+    if (!s_pairing_active) {
+        return;
+    }
+    TickType_t now = xTaskGetTickCount();
+    uint32_t elapsed_ms = s_pairing_started_ticks ? (uint32_t)((now - s_pairing_started_ticks) * portTICK_PERIOD_MS) : 0;
+    ESP_LOGI(TAG, "315 pairing cancelled: %s (elapsed %" PRIu32 "ms)", reason ? reason : "unknown", elapsed_ms);
+    s_pairing_active = false;
+    s_pairing_ignore_button = false;
+    s_pairing_started_ticks = 0;
+    s_pairing_deadline_ticks = 0;
+}
+
+static void pairing_process(TickType_t now, bool button_pressed, TickType_t press_tick)
+{
+    if (button_pressed && press_tick != 0) {
+        uint32_t held_ms = (uint32_t)((now - press_tick) * portTICK_PERIOD_MS);
+        if (!s_pairing_active) {
+            if (held_ms >= PAIRING_HOLD_MIN_MS && held_ms < PAIRING_HOLD_MAX_MS) {
+                pairing_start(now);
+            }
+        } else if (held_ms > PAIRING_HOLD_MAX_MS && s_pairing_ignore_button) {
+            pairing_cancel("button held too long");
+        }
+    }
+
+    if (!button_pressed && s_pairing_ignore_button && s_pairing_active) {
+        s_pairing_ignore_button = false;
+    }
+
+    if (s_pairing_active && s_pairing_deadline_ticks != 0) {
+        if ((int32_t)(now - s_pairing_deadline_ticks) >= 0) {
+            pairing_cancel("timeout");
+        }
+    }
 }
 
 static void button_task(void *arg)
@@ -76,11 +179,21 @@ static void button_task(void *arg)
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_PERIOD_MS));
+        TickType_t now = xTaskGetTickCount();
         uint8_t raw = read_button_mask();
         for (size_t i = 0; i < BUTTON_COUNT; ++i) {
             bool current_level = (raw >> i) & 0x1;
             bool stable_level = (stable_state >> i) & 0x1;
+
             if (current_level != stable_level) {
+                if (s_pairing_active) {
+                    if (i >= INDEX_RF_D0 && !current_level) {
+                        debounce_counters[i] = BUTTON_DEBOUNCE_COUNT;
+                    } else if (i == PAIRING_BUTTON_INDEX && !current_level && !s_pairing_ignore_button) {
+                        debounce_counters[i] = BUTTON_DEBOUNCE_COUNT;
+                    }
+                }
+
                 if (debounce_counters[i] < BUTTON_DEBOUNCE_COUNT) {
                     debounce_counters[i]++;
                 }
@@ -88,19 +201,52 @@ static void button_task(void *arg)
                     stable_state = (stable_state & ~(1U << i)) | (current_level << i);
                     debounce_counters[i] = 0;
                     if (!current_level) {
-                        press_ticks[i] = xTaskGetTickCount();
+                        press_ticks[i] = now;
                         long_triggered[i] = false;
                         app_backlight_user_activity();
+
+                        if (i == PAIRING_BUTTON_INDEX) {
+                            if (s_pairing_active && !s_pairing_ignore_button) {
+                                pairing_success("pair button pulse");
+                            }
+                        }
+
                         if (i == INDEX_RF_D2) {
+                            if (s_pairing_active) {
+                                pairing_success("RF315 D2");
+                            }
                             iot_client_report_alarm(IOT_ALARM_SENSOR_GAS);
                         } else if (i == INDEX_RF_D1) {
+                            if (s_pairing_active) {
+                                pairing_success("RF315 D1");
+                            }
                             iot_client_report_alarm(IOT_ALARM_SENSOR_EMERGENCY);
                         } else if (i == INDEX_RF_D0) {
+                            if (s_pairing_active) {
+                                pairing_success("RF315 D0");
+                            }
                             iot_client_report_alarm(IOT_ALARM_SENSOR_INFRARED);
+                        } else if (i == INDEX_RF_D3) {
+                            if (s_pairing_active) {
+                                pairing_success("RF315 D3");
+                            }
                         }
                     } else {
+                        TickType_t pressed_at = press_ticks[i];
                         press_ticks[i] = 0;
                         long_triggered[i] = false;
+
+                        if (i == PAIRING_BUTTON_INDEX) {
+                            if (pressed_at != 0 && !s_pairing_active) {
+                                uint32_t held_ms = (uint32_t)((now - pressed_at) * portTICK_PERIOD_MS);
+                                if (held_ms >= PAIRING_HOLD_MIN_MS && held_ms < PAIRING_HOLD_MAX_MS) {
+                                    pairing_start(now);
+                                }
+                            }
+                            if (s_pairing_ignore_button) {
+                                s_pairing_ignore_button = false;
+                            }
+                        }
                     }
                     ESP_LOGI(TAG, "%s (GPIO %d) %s", s_button_labels[i], s_button_pins[i],
                              current_level ? "released" : "pressed");
@@ -112,14 +258,17 @@ static void button_task(void *arg)
 
         if (!long_triggered[FACTORY_RESET_BUTTON_INDEX]) {
             bool pressed = ((stable_state >> FACTORY_RESET_BUTTON_INDEX) & 0x1) == 0;
-            if (pressed && press_ticks[FACTORY_RESET_BUTTON_INDEX] != 0) {
-                TickType_t now = xTaskGetTickCount();
-                if ((now - press_ticks[FACTORY_RESET_BUTTON_INDEX]) >= pdMS_TO_TICKS(FACTORY_RESET_HOLD_MS)) {
+            TickType_t press_tick = press_ticks[FACTORY_RESET_BUTTON_INDEX];
+            if (pressed && press_tick != 0) {
+                if ((now - press_tick) >= pdMS_TO_TICKS(FACTORY_RESET_HOLD_MS)) {
                     long_triggered[FACTORY_RESET_BUTTON_INDEX] = true;
                     trigger_factory_reset();
                 }
             }
         }
+
+        bool pairing_pressed = ((stable_state >> PAIRING_BUTTON_INDEX) & 0x1) == 0;
+        pairing_process(now, pairing_pressed, press_ticks[PAIRING_BUTTON_INDEX]);
     }
 }
 
