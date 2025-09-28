@@ -19,6 +19,7 @@
 #include "esp_https_ota.h"
 #include "esp_system.h"
 #include "esp_app_desc.h"
+#include "esp_timer.h"
 #include "mqtt_client.h"
 #include "nvs.h"
 #include "cJSON.h"
@@ -77,6 +78,11 @@ static bool                     s_stop_worker = false;
 static SemaphoreHandle_t        s_mutex;
 static bool                     s_mqtt_connected = false;
 
+#define OPEN_DOOR_COOLDOWN_US (3000LL * 1000)
+extern const uint8_t door_sound_start[] asm("_binary_door_aac_start");
+extern const uint8_t door_sound_end[] asm("_binary_door_aac_end");
+static int64_t s_last_open_door_attempt_us = 0;
+
 static iot_credentials_t s_credentials = { 0 };
 static bool              s_has_credentials = false;
 static bool              s_props_loaded = false;
@@ -103,6 +109,7 @@ static void save_property_value(const char *key, int value);
 static void publish_properties(void);
 static void alarm_task(void *arg);
 static void ensure_alarm_worker(void);
+static void play_open_door_success_sound(void);
 static esp_err_t send_alarm_report(iot_alarm_sensor_type_t type);
 static const char *alarm_sensor_to_string(iot_alarm_sensor_type_t type);
 static esp_err_t perform_simple_post(const char *url_path, const char *body, int body_len);
@@ -795,6 +802,19 @@ static void ensure_alarm_worker(void)
     }
 }
 
+static void play_open_door_success_sound(void)
+{
+    int size = (int)(door_sound_end - door_sound_start);
+    if (size <= 0) {
+        ESP_LOGW(TAG, "Door sound asset missing");
+        return;
+    }
+    int ret = play_music(door_sound_start, size, 0);
+    if (ret != 0) {
+        ESP_LOGW(TAG, "Failed to play door sound (%d)", ret);
+    }
+}
+
 esp_err_t iot_client_report_alarm(iot_alarm_sensor_type_t type)
 {
     ensure_alarm_worker();
@@ -811,22 +831,103 @@ esp_err_t iot_client_report_alarm(iot_alarm_sensor_type_t type)
 
 esp_err_t iot_client_request_open_door(void)
 {
+    int64_t now = esp_timer_get_time();
+    if (s_last_open_door_attempt_us != 0) {
+        int64_t elapsed_us = now - s_last_open_door_attempt_us;
+        if (elapsed_us >= 0 && elapsed_us < OPEN_DOOR_COOLDOWN_US) {
+            ESP_LOGW(TAG, "Open-door request throttled (%" PRId64 " ms since last)", elapsed_us / 1000);
+            return ESP_OK;
+        }
+    }
+
     esp_err_t err = ensure_credentials();
     if (err != ESP_OK) {
         return err;
     }
 
+    s_last_open_door_attempt_us = now;
+
     const char *mac = iot_get_unique_mac();
     char body[64];
     int len = snprintf(body, sizeof(body), "{\"macAddress\":\"%s\"}", mac ? mac : "");
     if (len < 0 || len >= (int)sizeof(body)) {
+        s_last_open_door_attempt_us = 0;
         return ESP_ERR_INVALID_SIZE;
     }
-    esp_err_t post_err = perform_simple_post("/api/doorbell/open-door", body, len);
-    if (post_err == ESP_OK) {
-        ESP_LOGI(TAG, "Open-door request sent");
+
+    http_resp_buf_t resp_buf = { 0 };
+    esp_http_client_config_t cfg = {
+        .url = "https://things.uu-shequ.com/api/doorbell/open-door",
+        .method = HTTP_METHOD_POST,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 8000,
+        .event_handler = http_event_handler,
+        .user_data = &resp_buf,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        s_last_open_door_attempt_us = 0;
+        return ESP_FAIL;
     }
-    return post_err;
+
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_header(client, "Authorization", BASIC_AUTH_HEADER);
+    esp_http_client_set_post_field(client, body, len);
+
+    esp_err_t http_err = esp_http_client_perform(client);
+    if (http_err != ESP_OK) {
+        ESP_LOGE(TAG, "Open-door HTTP error: %s", esp_err_to_name(http_err));
+        esp_http_client_cleanup(client);
+        free(resp_buf.buf);
+        s_last_open_door_attempt_us = 0;
+        return http_err;
+    }
+
+    int status = esp_http_client_get_status_code(client);
+    if (status != 200) {
+        ESP_LOGE(TAG, "Open-door HTTP status %d", status);
+        esp_http_client_cleanup(client);
+        free(resp_buf.buf);
+        s_last_open_door_attempt_us = 0;
+        return ESP_FAIL;
+    }
+
+    esp_http_client_cleanup(client);
+
+    if (!resp_buf.buf || resp_buf.len == 0) {
+        ESP_LOGE(TAG, "Open-door empty response");
+        free(resp_buf.buf);
+        s_last_open_door_attempt_us = 0;
+        return ESP_FAIL;
+    }
+    resp_buf.buf[resp_buf.len] = '\0';
+
+    cJSON *root = cJSON_Parse(resp_buf.buf);
+    if (!root) {
+        ESP_LOGE(TAG, "Open-door JSON parse fail: %s", resp_buf.buf);
+        free(resp_buf.buf);
+        s_last_open_door_attempt_us = 0;
+        return ESP_FAIL;
+    }
+
+    cJSON *code = cJSON_GetObjectItem(root, "code");
+    cJSON *msg = cJSON_GetObjectItem(root, "message");
+    int result_code = cJSON_IsNumber(code) ? code->valueint : -1;
+    const char *message = (msg && cJSON_IsString(msg)) ? msg->valuestring : "unknown";
+
+    esp_err_t result = ESP_OK;
+    if (result_code != 0) {
+        ESP_LOGW(TAG, "Open-door request rejected: %s (code %d)", message, result_code);
+        result = ESP_FAIL;
+        s_last_open_door_attempt_us = 0;
+    } else {
+        ESP_LOGI(TAG, "Open-door request succeeded: %s", message);
+        play_open_door_success_sound();
+    }
+
+    cJSON_Delete(root);
+    free(resp_buf.buf);
+    return result;
 }
 
 bool iot_client_is_mqtt_connected(void)
