@@ -208,6 +208,52 @@ static esp_event_handler_instance_t wifi_any_id_handler;
 static esp_event_handler_instance_t wifi_got_ip_handler;
 static esp_netif_t *wifi_netif = NULL;
 static wifi_config_t wifi_config = { 0 };
+static bool preferred_loaded = false;
+
+static void ensure_preferred_loaded(void)
+{
+    if (preferred_loaded) {
+        return;
+    }
+    preferred_loaded = true;
+    nvs_handle_t wifi_nvs = 0;
+    if (nvs_open(PART_NAME, NVS_READWRITE, &wifi_nvs) == ESP_OK) {
+        uint8_t stored = 0;  // 初始化为0，而不是当前值
+        if (nvs_get_u8(wifi_nvs, "pref", &stored) == ESP_OK) {
+            if (stored <= NETWORK_BACKEND_ETHERNET) {
+                preferred_backend = (network_backend_t)stored;
+                ESP_LOGI(TAG, "Loaded preferred backend from NVS: %d", stored);
+            } else {
+                ESP_LOGW(TAG, "Invalid preferred backend in NVS: %d, using default", stored);
+            }
+        } else {
+            ESP_LOGI(TAG, "No preferred backend in NVS, using default: %d", preferred_backend);
+        }
+        nvs_close(wifi_nvs);
+    }
+}
+
+static esp_err_t persist_preferred_backend(network_backend_t backend)
+{
+    nvs_handle_t wifi_nvs = 0;
+    esp_err_t err = nvs_open(PART_NAME, NVS_READWRITE, &wifi_nvs);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to open NVS for preferred backend: %s", esp_err_to_name(err));
+        return err;
+    }
+    err = nvs_set_u8(wifi_nvs, "pref", (uint8_t)backend);
+    if (err == ESP_OK) {
+        err = nvs_commit(wifi_nvs);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Saved preferred backend to NVS: %d", backend);
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to save preferred backend: %s", esp_err_to_name(err));
+    }
+    nvs_close(wifi_nvs);
+    return err;
+}
 
 #ifdef CONFIG_NETWORK_USE_MODEM
 static bool modem_initialized = false;
@@ -339,9 +385,14 @@ static bool load_from_nvs(void)
             if (nvs_get_str(wifi_nvs, WIFI_PSW_KEY, (char *)wifi_config.sta.password, &size) == ESP_OK) {
                 wifi_config.sta.password[size] = '\0';
                 load_ok = true;
+                ESP_LOGI(TAG, "Loaded WiFi config from NVS: SSID='%s', PWD len=%d, auto_connect=%d", 
+                         wifi_config.sta.ssid, strlen((char*)wifi_config.sta.password), s_auto_connect);
             }
         }
         nvs_close(wifi_nvs);
+    }
+    if (!load_ok) {
+        ESP_LOGW(TAG, "Failed to load WiFi config from NVS");
     }
     return load_ok;
 }
@@ -349,12 +400,35 @@ static bool load_from_nvs(void)
 static void store_to_nvs(void)
 {
     nvs_handle_t wifi_nvs = 0;
-    if (nvs_open(PART_NAME, NVS_READWRITE, &wifi_nvs) == ESP_OK) {
-        nvs_set_str(wifi_nvs, WIFI_SSID_KEY, (char *)wifi_config.sta.ssid);
-        nvs_set_str(wifi_nvs, WIFI_PSW_KEY, (char *)wifi_config.sta.password);
-        nvs_set_u8(wifi_nvs, WIFI_AUTO_KEY, s_auto_connect ? 1 : 0);
-        nvs_commit(wifi_nvs);
+    esp_err_t err = nvs_open(PART_NAME, NVS_READWRITE, &wifi_nvs);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Storing WiFi config: SSID='%s', PWD len=%d", 
+                 wifi_config.sta.ssid, strlen((char*)wifi_config.sta.password));
+        
+        err = nvs_set_str(wifi_nvs, WIFI_SSID_KEY, (char *)wifi_config.sta.ssid);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to save SSID: %s", esp_err_to_name(err));
+        }
+        
+        err = nvs_set_str(wifi_nvs, WIFI_PSW_KEY, (char *)wifi_config.sta.password);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to save password: %s", esp_err_to_name(err));
+        }
+        
+        err = nvs_set_u8(wifi_nvs, WIFI_AUTO_KEY, s_auto_connect ? 1 : 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to save auto-connect: %s", esp_err_to_name(err));
+        }
+        
+        err = nvs_commit(wifi_nvs);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "WiFi config saved to NVS successfully");
+        } else {
+            ESP_LOGE(TAG, "Failed to commit WiFi config: %s", esp_err_to_name(err));
+        }
         nvs_close(wifi_nvs);
+    } else {
+        ESP_LOGE(TAG, "Failed to open NVS for WiFi config: %s", esp_err_to_name(err));
     }
 }
 
@@ -362,17 +436,21 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        if (s_connect_requested) {
+        if (s_connect_requested && preferred_backend == NETWORK_BACKEND_WIFI) {
             esp_wifi_connect();
         } else {
-            ESP_LOGI(TAG, "Wi-Fi STA started, auto-connect disabled");
+            ESP_LOGI(TAG, "Wi-Fi STA started, auto-connect disabled (s_connect_requested=%d, preferred_backend=%d)", 
+                     s_connect_requested, preferred_backend);
         }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_connected_flag = false;
         update_connection_state();
-        if (s_connect_requested) {
+        if (s_connect_requested && preferred_backend == NETWORK_BACKEND_WIFI) {
             esp_wifi_connect();
-            ESP_LOGI(TAG, "Retry connect AP");
+            ESP_LOGI(TAG, "Retry connect AP (WiFi mode)");
+        } else {
+            ESP_LOGI(TAG, "WiFi disconnected but not retrying (s_connect_requested=%d, preferred_backend=%d)", 
+                     s_connect_requested, preferred_backend);
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
@@ -387,9 +465,13 @@ static int wifi_backend_init(const char *ssid, const char *password, bool autost
 {
     ESP_LOGI(TAG, "wifi_backend_init autostart=%d", autostart);
     ensure_base_init();
+    
+    // 只在第一次初始化时创建WiFi网络接口
     if (!wifi_netif) {
         wifi_netif = esp_netif_create_default_wifi_sta();
+        ESP_LOGI(TAG, "Created WiFi station netif");
     }
+    
     if (!wifi_initialized) {
         wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
         ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -398,34 +480,54 @@ static int wifi_backend_init(const char *ssid, const char *password, bool autost
         ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                             &wifi_event_handler, NULL, &wifi_got_ip_handler));
         wifi_initialized = true;
+        ESP_LOGI(TAG, "WiFi driver initialized");
     }
 
     bool updated = false;
-    if (ssid && ssid[0]) {
-        size_t len = MIN(sizeof(wifi_config.sta.ssid) - 1, strlen(ssid));
-        memcpy(wifi_config.sta.ssid, ssid, len);
-        wifi_config.sta.ssid[len] = '\0';
+    
+    // 优先从NVS加载已保存的WiFi配置
+    if (load_from_nvs()) {
+        ESP_LOGI(TAG, "Using saved WiFi config from NVS");
         updated = true;
-    }
-    if (password && password[0]) {
-        size_t len = MIN(sizeof(wifi_config.sta.password) - 1, strlen(password));
-        memcpy(wifi_config.sta.password, password, len);
-        wifi_config.sta.password[len] = '\0';
-        updated = true;
-    }
-    if (!updated) {
-        load_from_nvs();
+    } else {
+        // 只有在NVS中没有配置时才使用传入的参数
+        ESP_LOGI(TAG, "No saved WiFi config, using provided parameters");
+        if (ssid && ssid[0]) {
+            size_t len = MIN(sizeof(wifi_config.sta.ssid) - 1, strlen(ssid));
+            memcpy(wifi_config.sta.ssid, ssid, len);
+            wifi_config.sta.ssid[len] = '\0';
+            updated = true;
+        }
+        if (password && password[0]) {
+            size_t len = MIN(sizeof(wifi_config.sta.password) - 1, strlen(password));
+            memcpy(wifi_config.sta.password, password, len);
+            wifi_config.sta.password[len] = '\0';
+            updated = true;
+        }
     }
 
     wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     s_connect_requested = autostart ? s_auto_connect : false;
 
+    ESP_LOGI(TAG, "wifi_backend_init: autostart=%d, s_auto_connect=%d, s_connect_requested=%d, preferred_backend=%d", 
+             autostart, s_auto_connect, s_connect_requested, preferred_backend);
+
+    // 在4G模式下，强制禁用WiFi自动连接
+    if (preferred_backend == NETWORK_BACKEND_MODEM) {
+        s_connect_requested = false;
+        ESP_LOGI(TAG, "4G mode active: WiFi auto-connect disabled");
+    }
+
     if (autostart && s_connect_requested) {
+        ESP_LOGI(TAG, "Starting WiFi connection to SSID: '%s'", wifi_config.sta.ssid);
         esp_wifi_set_mode(WIFI_MODE_STA);
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
         esp_wifi_set_ps(WIFI_PS_NONE);
         ESP_ERROR_CHECK(esp_wifi_start());
         wifi_started = true;
+        ESP_LOGI(TAG, "WiFi started and connecting");
+    } else {
+        ESP_LOGI(TAG, "WiFi initialized but not started (autostart=%d, s_connect_requested=%d)", autostart, s_connect_requested);
     }
 
     update_connection_state();
@@ -489,22 +591,57 @@ static esp_err_t modem_backend_init(void)
 int network_init(const char *ssid, const char *password, network_connect_cb cb)
 {
     connect_cb = cb;
+    ensure_preferred_loaded();  // 加载首选后端设置
+    
+    ESP_LOGI(TAG, "network_init: preferred_backend=%d, modem_initialized=%d, wifi_initialized=%d", 
+             preferred_backend, 
 #ifdef CONFIG_NETWORK_USE_MODEM
-    esp_err_t modem_err = modem_backend_init();
-    ESP_LOGI(TAG, "network_init: modem_err=%s preferred=%d", esp_err_to_name(modem_err), preferred_backend);
-    if (modem_err == ESP_OK && preferred_backend == NETWORK_BACKEND_MODEM) {
-        wifi_backend_init(ssid, password, false);
-        return 0;
+             modem_initialized,
+#else
+             0,
+#endif
+             wifi_initialized);
+    
+#ifdef CONFIG_NETWORK_USE_MODEM
+    // 只在明确优选4G模式时才初始化4G模块
+    if (preferred_backend == NETWORK_BACKEND_MODEM) {
+        ESP_LOGI(TAG, "Preferred backend is MODEM, initializing 4G mode only");
+        if (!modem_initialized) {
+            esp_err_t modem_err = modem_backend_init();
+            ESP_LOGI(TAG, "network_init: modem_err=%s preferred=%d", esp_err_to_name(modem_err), preferred_backend);
+            if (modem_err != ESP_OK) {
+                ESP_LOGW(TAG, "Modem init failed (%s), falling back to Wi-Fi", esp_err_to_name(modem_err));
+                preferred_backend = NETWORK_BACKEND_WIFI;
+                persist_preferred_backend(NETWORK_BACKEND_WIFI);
+                // 继续执行WiFi初始化
+            } else {
+                // 4G初始化成功，作为备用初始化WiFi但不自动启动
+                if (!wifi_initialized) {
+                    wifi_backend_init(ssid, password, false);  // WiFi作为备用，不自动启动
+                }
+                return 0;
+            }
+        } else {
+            // 4G已初始化，只作为备用初始化WiFi
+            if (!wifi_initialized) {
+                wifi_backend_init(ssid, password, false);  // WiFi作为备用，不自动启动  
+            }
+            return 0;
+        }
     }
-    if (modem_err != ESP_OK) {
-        ESP_LOGW(TAG, "Modem init failed (%s), using Wi-Fi", esp_err_to_name(modem_err));
-        preferred_backend = NETWORK_BACKEND_WIFI;
+    
+    // WiFi模式：不初始化4G模块，避免网络接口冲突
+    ESP_LOGI(TAG, "network_init: using Wi-Fi mode, modem disabled for better UDP performance");
+    if (!wifi_initialized) {
+        wifi_backend_init(ssid, password, true);
     }
-    wifi_backend_init(ssid, password, true);
     return 0;
 #else
     preferred_backend = NETWORK_BACKEND_WIFI;
-    return wifi_backend_init(ssid, password, true);
+    if (!wifi_initialized) {
+        wifi_backend_init(ssid, password, true);
+    }
+    return 0;
 #endif
 }
 
@@ -525,8 +662,30 @@ bool network_is_connected(void)
 int network_connect_wifi(const char *ssid, const char *password)
 {
     preferred_backend = NETWORK_BACKEND_WIFI;
+    persist_preferred_backend(NETWORK_BACKEND_WIFI);  // 保存到NVS
+    
+    // 停止4G模块，避免与WiFi冲突
+#ifdef CONFIG_NETWORK_USE_MODEM
+    if (modem_initialized) {
+        ESP_LOGI(TAG, "Stopping modem PPP for WiFi connection");
+        modem_board_ppp_auto_connect(false);
+        modem_board_ppp_stop(5000);
+        modem_connected_flag = false;
+        modem_signal_valid = false;
+        modem_cached_rssi_dbm = INT_MIN;
+        modem_cached_ber = 0;
+    }
+#endif
+    
     wifi_backend_init(ssid, password, true);
     s_connect_requested = true;
+    
+    // 立即保存WiFi配置到NVS，确保重启后能使用
+    if (ssid && password) {
+        ESP_LOGI(TAG, "Immediately saving WiFi credentials for: %s", ssid);
+        store_to_nvs();
+    }
+    
     if (wifi_started) {
         esp_wifi_disconnect();
         esp_wifi_stop();
@@ -598,6 +757,21 @@ int network_set_preferred_backend(network_backend_t backend)
     if (backend == NETWORK_BACKEND_WIFI) {
         ESP_LOGI(TAG, "Switch preferred backend to Wi-Fi");
         preferred_backend = backend;
+        persist_preferred_backend(backend);  // 保存到NVS
+        
+        // 停止4G模块，避免网络接口冲突
+#ifdef CONFIG_NETWORK_USE_MODEM
+        if (modem_initialized) {
+            ESP_LOGI(TAG, "Stopping modem PPP for Wi-Fi mode");
+            modem_board_ppp_auto_connect(false);
+            modem_board_ppp_stop(5000);
+            modem_connected_flag = false;
+            modem_signal_valid = false;
+            modem_cached_rssi_dbm = INT_MIN;
+            modem_cached_ber = 0;
+        }
+#endif
+        
         if (!wifi_initialized) {
             wifi_backend_init(NULL, NULL, true);
         }
@@ -609,6 +783,7 @@ int network_set_preferred_backend(network_backend_t backend)
         ESP_LOGI(TAG, "Switch preferred backend to Modem");
         if (modem_backend_init() == ESP_OK) {
             preferred_backend = backend;
+            persist_preferred_backend(backend);  // 保存到NVS
             update_connection_state();
             return 0;
         }

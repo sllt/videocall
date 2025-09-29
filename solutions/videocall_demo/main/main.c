@@ -375,6 +375,18 @@ static int wifi_auto_cli(int argc, char **argv)
     return 0;
 }
 
+static int modem_cli(int argc, char **argv)
+{
+    ESP_LOGI(TAG, "Switching to 4G/Modem mode...");
+    if (network_set_preferred_backend(NETWORK_BACKEND_MODEM) == 0) {
+        ESP_LOGI(TAG, "Successfully switched to 4G mode");
+        return 0;
+    } else {
+        ESP_LOGE(TAG, "Failed to switch to 4G mode (modem not available)");
+        return -1;
+    }
+}
+
 static int capture_to_player_cli(int argc, char **argv)
 {
     return test_capture_to_player();
@@ -711,6 +723,11 @@ static int init_console()
             .command = "wifi_auto",
             .help = "wifi_auto [on|off]\r\n",
             .func = wifi_auto_cli,
+        },
+        {
+            .command = "modem",
+            .help = "Switch to 4G/Modem mode\r\n",
+            .func = modem_cli,
         },
         {
             .command = "net_icon",
