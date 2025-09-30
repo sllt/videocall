@@ -30,6 +30,7 @@
 #include "common.h"
 #include "network.h"
 #include "lvgl_home.h"
+#include "intercom_ui/intercom_ui.h"
 
 #define TAG "IOT_CLIENT"
 
@@ -61,6 +62,7 @@ static const char *s_service_ids[] = {
     "joinRoom",
     "connectWifi",
     "restart",
+    "hangupCall",
 };
 
 static const char *OTA_UPGRADE_TOPIC_FMT = "/sys/%s/%s/ota/upgrade";
@@ -77,6 +79,7 @@ static QueueHandle_t            s_alarm_queue = NULL;
 static bool                     s_stop_worker = false;
 static SemaphoreHandle_t        s_mutex;
 static bool                     s_mqtt_connected = false;
+static bool                     s_mqtt_needs_restart = false;  // 标志需要重启MQTT
 
 #define OPEN_DOOR_COOLDOWN_US (3000LL * 1000)
 extern const uint8_t door_sound_start[] asm("_binary_door_aac_start");
@@ -95,6 +98,7 @@ static int               s_network_mode =
 static int               s_ice_mode = 0;
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
+static esp_err_t mqtt_start(void);
 static esp_err_t http_event_handler(esp_http_client_event_t *evt);
 static void handle_service_call(const char *service_id, const char *payload, int payload_len);
 static void send_service_response(const char *service_id, const char *request_id, cJSON *data, bool success, const char *message);
@@ -330,27 +334,79 @@ static esp_err_t ensure_credentials(void)
     return err;
 }
 
-static esp_err_t mqtt_start(void)
+static void mqtt_stop_internal(void)
 {
     if (s_mqtt) {
+        ESP_LOGI(TAG, "Stopping MQTT client");
+        esp_mqtt_client_unregister_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler);
+        esp_mqtt_client_stop(s_mqtt);
+        esp_mqtt_client_destroy(s_mqtt);
+        s_mqtt = NULL;
+        s_mqtt_connected = false;
+    }
+}
+
+// 独立任务处理MQTT重启,避免在MQTT回调中停止客户端导致死锁
+static void mqtt_restart_task(void *arg)
+{
+    ESP_LOGI(TAG, "MQTT restart task started");
+    // 等待断开完成
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    // 停止旧客户端
+    mqtt_stop_internal();
+
+    // 短暂延迟
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    // 启动新客户端
+    mqtt_start();
+
+    s_mqtt_needs_restart = false;
+    ESP_LOGI(TAG, "MQTT restart task completed");
+    vTaskDelete(NULL);
+}
+
+static esp_err_t mqtt_start(void)
+{
+    ESP_LOGI(TAG, "mqtt_start() called, s_mqtt=%p, s_mqtt_needs_restart=%d", s_mqtt, s_mqtt_needs_restart);
+
+    // 如果MQTT客户端已存在,标记需要重启并创建独立任务处理(避免死锁)
+    if (s_mqtt) {
+        if (s_mqtt_needs_restart) {
+            ESP_LOGI(TAG, "MQTT restart already in progress");
+            return ESP_OK;
+        }
+        ESP_LOGI(TAG, "MQTT already running, scheduling restart");
+        s_mqtt_needs_restart = true;
+        // 创建独立任务处理重启
+        BaseType_t ret = xTaskCreate(mqtt_restart_task, "mqtt_restart", 4096, NULL, 5, NULL);
+        ESP_LOGI(TAG, "Created mqtt_restart_task, ret=%d", ret);
         return ESP_OK;
     }
+
     esp_mqtt_client_config_t cfg = {
         .broker.address.uri = "mqtt://things.uu-shequ.com:1883",
         .credentials.username = s_credentials.device_id,
         .credentials.client_id = s_credentials.device_id,
         .credentials.authentication.password = s_credentials.device_secret,
-        .session.keepalive = 10,  // 降低到10秒,避免服务端15秒timeout
-        .network.timeout_ms = 30000,  // 增加到30秒,避免网络操作超时
-        .network.disable_auto_reconnect = true,  // 启用自动重连
+        .session.keepalive = 60,
+        .session.disable_clean_session = false,
+        .network.timeout_ms = 30000,
+        .network.disable_auto_reconnect = false,
+        .buffer.size = 2048,
+        .buffer.out_size = 2048,
     };
+    ESP_LOGI(TAG, "MQTT init with client_id: %s", s_credentials.device_id);
     s_mqtt = esp_mqtt_client_init(&cfg);
     if (!s_mqtt) {
         ESP_LOGE(TAG, "Failed to init MQTT client");
         return ESP_FAIL;
     }
     esp_mqtt_client_register_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
-    return esp_mqtt_client_start(s_mqtt);
+    esp_err_t err = esp_mqtt_client_start(s_mqtt);
+    ESP_LOGI(TAG, "esp_mqtt_client_start returned: %s", esp_err_to_name(err));
+    return err;
 }
 
 static void subscribe_service_topics(void)
@@ -362,28 +418,44 @@ static void subscribe_service_topics(void)
         char topic[128];
         snprintf(topic, sizeof(topic), "/sys/%s/%s/thing/service/%s/call",
                  s_credentials.product_key, s_credentials.device_id, s_service_ids[i]);
-        int msg_id = esp_mqtt_client_subscribe(s_mqtt, topic, 1);
+        int msg_id = esp_mqtt_client_subscribe(s_mqtt, topic, 1);  // QoS=1,确保控制指令可靠送达
         ESP_LOGI(TAG, "Subscribe %s (msg_id=%d)", topic, msg_id);
     }
     char ota_topic[128];
     snprintf(ota_topic, sizeof(ota_topic), OTA_UPGRADE_TOPIC_FMT,
              s_credentials.product_key, s_credentials.device_id);
-    int ota_id = esp_mqtt_client_subscribe(s_mqtt, ota_topic, 1);
+    int ota_id = esp_mqtt_client_subscribe(s_mqtt, ota_topic, 1);  // QoS=1,确保OTA指令可靠送达
     ESP_LOGI(TAG, "Subscribe %s (msg_id=%d)", ota_topic, ota_id);
 }
 
 static esp_err_t handle_mqtt_event(esp_mqtt_event_handle_t event)
 {
+    ESP_LOGI(TAG, "MQTT event: %d", event->event_id);  // 添加所有事件的日志
     switch (event->event_id) {
         case MQTT_EVENT_CONNECTED:
             s_mqtt_connected = true;
-            ESP_LOGI(TAG, "MQTT connected");
+            ESP_LOGI(TAG, "MQTT connected (session_present=%d)", event->session_present);
             subscribe_service_topics();
             schedule_property_report(true);
             break;
         case MQTT_EVENT_DISCONNECTED:
             s_mqtt_connected = false;
             ESP_LOGW(TAG, "MQTT disconnected");
+            break;
+        case MQTT_EVENT_SUBSCRIBED:
+            ESP_LOGI(TAG, "MQTT_EVENT_SUBSCRIBED, msg_id=%d", event->msg_id);
+            break;
+        case MQTT_EVENT_UNSUBSCRIBED:
+            ESP_LOGI(TAG, "MQTT_EVENT_UNSUBSCRIBED, msg_id=%d", event->msg_id);
+            break;
+        case MQTT_EVENT_PUBLISHED:
+            ESP_LOGI(TAG, "MQTT_EVENT_PUBLISHED, msg_id=%d", event->msg_id);
+            break;
+        case MQTT_EVENT_ERROR:
+            ESP_LOGE(TAG, "MQTT_EVENT_ERROR, error_type=%d", event->error_handle->error_type);
+            if (event->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT) {
+                ESP_LOGE(TAG, "  TCP transport error: %d", event->error_handle->esp_transport_sock_errno);
+            }
             break;
         case MQTT_EVENT_DATA:
             if (event->topic && event->topic_len > 0) {
@@ -440,8 +512,8 @@ static void send_ota_reply(const char *request_id, int code, const char *message
     if (!payload) {
         return;
     }
-    esp_mqtt_client_publish(s_mqtt, topic, payload, 0, 1, 0);
-    ESP_LOGI(TAG, "OTA reply -> %s", payload);
+    int msg_id = esp_mqtt_client_enqueue(s_mqtt, topic, payload, 0, 1, 0, true);  // QoS=1,确保OTA响应可靠
+    ESP_LOGI(TAG, "OTA reply (msg_id=%d) -> %s", msg_id, payload);
     free(payload);
 }
 
@@ -614,8 +686,8 @@ static void send_service_response(const char *service_id, const char *request_id
     if (!payload) {
         return;
     }
-    esp_mqtt_client_publish(s_mqtt, topic, payload, 0, 1, 0);
-    ESP_LOGI(TAG, "Service response %s -> %s", service_id, payload);
+    int msg_id = esp_mqtt_client_enqueue(s_mqtt, topic, payload, 0, 1, 0, true);  // QoS=1,确保服务响应可靠
+    ESP_LOGI(TAG, "Service response %s (msg_id=%d) -> %s", service_id, msg_id, payload);
     free(payload);
 }
 
@@ -655,6 +727,12 @@ static void publish_properties(void)
     if (!s_mqtt) {
         return;
     }
+    // 加锁防止并发调用esp_mqtt_client_publish
+    if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        ESP_LOGW(TAG, "Failed to acquire mutex for property publish");
+        return;
+    }
+
     load_property_state();
     char topic[128];
     snprintf(topic, sizeof(topic), "/sys/%s/%s/thing/property/post",
@@ -680,11 +758,14 @@ static void publish_properties(void)
     char *payload = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!payload) {
+        xSemaphoreGive(s_mutex);
         return;
     }
-    esp_mqtt_client_publish(s_mqtt, topic, payload, 0, 1, 0);
-    ESP_LOGI(TAG, "Property post -> %s", payload);
+    int msg_id = esp_mqtt_client_enqueue(s_mqtt, topic, payload, 0, 0, 0, true);  // 非阻塞发送
+    ESP_LOGI(TAG, "Property post (msg_id=%d) -> %s", msg_id, payload);
     free(payload);
+
+    xSemaphoreGive(s_mutex);
 }
 
 static const char *alarm_sensor_to_string(iot_alarm_sensor_type_t type)
@@ -1102,6 +1183,19 @@ static void handle_service_call(const char *service_id, const char *payload, int
         if (success && valid) {
             schedule_property_report(true);
         }
+    } else if (strcmp(service_id, "hangupCall") == 0) {
+        // 挂断正在进行的通话
+        bool success = true;
+        const char *msg = "OK";
+
+        // 直接调用挂断逻辑,不需要检查通话状态
+        // intercom_ui_handle_hangup会处理所有情况
+        intercom_ui_handle_hangup();
+
+        cJSON *data = cJSON_CreateObject();
+        cJSON_AddBoolToObject(data, "result", success);
+        cJSON_AddStringToObject(data, "message", msg);
+        send_service_response(service_id, req_id ? req_id : "", data, success, msg);
     } else if (strcmp(service_id, "restart") == 0) {
         int delay = 0;
         if (cJSON_IsObject(params)) {
@@ -1195,6 +1289,7 @@ static void handle_service_call(const char *service_id, const char *payload, int
 
 esp_err_t iot_client_start(void)
 {
+    ESP_LOGI(TAG, "iot_client_start() called");
     if (!s_mutex) {
         s_mutex = xSemaphoreCreateMutex();
     }
@@ -1202,18 +1297,37 @@ esp_err_t iot_client_start(void)
         return ESP_ERR_NO_MEM;
     }
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    if (s_mqtt) {
+
+    ESP_LOGI(TAG, "iot_client_start: s_mqtt=%p, s_mqtt_needs_restart=%d, s_worker_task=%p, s_stop_worker=%d",
+             s_mqtt, s_mqtt_needs_restart, s_worker_task, s_stop_worker);
+
+    // 如果MQTT正在重启,跳过,让重启任务完成
+    if (s_mqtt_needs_restart) {
+        ESP_LOGI(TAG, "MQTT restart in progress, skipping start");
         xSemaphoreGive(s_mutex);
         return ESP_OK;
     }
+
+    if (s_mqtt) {
+        ESP_LOGI(TAG, "MQTT already running, nothing to do");
+        xSemaphoreGive(s_mutex);
+        return ESP_OK;
+    }
+
+    // 清除stop标志,允许启动新的worker
+    s_stop_worker = false;
+
     ESP_LOGI(TAG, "Starting IoT client worker");
-    if (s_worker_task == NULL && !s_stop_worker) {
-        s_stop_worker = false;
+    if (s_worker_task == NULL) {
         if (xTaskCreate(worker_task, "iot_worker", 6 * 1024, NULL, 5, &s_worker_task) != pdPASS) {
             s_worker_task = NULL;
+            ESP_LOGE(TAG, "Failed to create iot_worker task");
             xSemaphoreGive(s_mutex);
             return ESP_ERR_NO_MEM;
         }
+        ESP_LOGI(TAG, "Created iot_worker task");
+    } else {
+        ESP_LOGW(TAG, "Worker task already exists, not creating new one");
     }
     xSemaphoreGive(s_mutex);
     return ESP_OK;
@@ -1234,12 +1348,7 @@ void iot_client_stop(void)
         vTaskDelete(s_property_task);
         s_property_task = NULL;
     }
-    if (s_mqtt) {
-        esp_mqtt_client_unregister_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler);
-        esp_mqtt_client_stop(s_mqtt);
-        esp_mqtt_client_destroy(s_mqtt);
-        s_mqtt = NULL;
-    }
+    mqtt_stop_internal();
     s_has_credentials = false;
     memset(&s_credentials, 0, sizeof(s_credentials));
     xSemaphoreGive(s_mutex);
@@ -1247,6 +1356,8 @@ void iot_client_stop(void)
 static void property_report_task(void *arg)
 {
     const TickType_t interval = pdMS_TO_TICKS(60000);
+    // 首次延迟,避免与MQTT_EVENT_CONNECTED中的立即发送冲突
+    vTaskDelay(interval);
     while (1) {
         if (!s_mqtt) {
             break;
