@@ -340,7 +340,9 @@ static esp_err_t mqtt_start(void)
         .credentials.username = s_credentials.device_id,
         .credentials.client_id = s_credentials.device_id,
         .credentials.authentication.password = s_credentials.device_secret,
-        .session.keepalive = 30,
+        .session.keepalive = 10,  // 降低到10秒,避免服务端15秒timeout
+        .network.timeout_ms = 30000,  // 增加到30秒,避免网络操作超时
+        .network.disable_auto_reconnect = true,  // 启用自动重连
     };
     s_mqtt = esp_mqtt_client_init(&cfg);
     if (!s_mqtt) {

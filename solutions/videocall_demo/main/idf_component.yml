@@ -19,7 +19,7 @@ dependencies:
   espressif/esp_wifi_remote:
     version: "^0.15.2"
   espressif/esp_hosted:
-    version: "^1.4.1"
+    version: "~2.0.13"
   espressif/json_parser:
     version: "^1.0.3"
   espressif/led_indicator:

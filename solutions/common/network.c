@@ -670,12 +670,12 @@ int network_connect_wifi(const char *ssid, const char *password)
         ESP_LOGI(TAG, "Stopping modem PPP for WiFi connection");
         modem_board_ppp_auto_connect(false);
         modem_board_ppp_stop(5000);
-        
-        // 完全去初始化4G模块，释放所有网络资源
-        ESP_LOGI(TAG, "Completely deinitializing modem for Wi-Fi mode");
-        modem_board_deinit();
-        modem_initialized = false;
-        
+
+        // 注意：不完全去初始化modem，只停止PPP连接
+        // 完全deinit会导致PPP netif定时器访问已释放的对象崩溃
+        // modem_board_deinit();
+        // modem_initialized = false;
+
         modem_connected_flag = false;
         modem_signal_valid = false;
         modem_cached_rssi_dbm = INT_MIN;
@@ -771,12 +771,12 @@ int network_set_preferred_backend(network_backend_t backend)
             ESP_LOGI(TAG, "Stopping modem PPP for Wi-Fi mode");
             modem_board_ppp_auto_connect(false);
             modem_board_ppp_stop(5000);
-            
-            // 完全去初始化4G模块，释放所有网络资源
-            ESP_LOGI(TAG, "Completely deinitializing modem for Wi-Fi mode");
-            modem_board_deinit();
-            modem_initialized = false;
-            
+
+            // 注意：不完全去初始化modem，只停止PPP连接
+            // 完全deinit会导致PPP netif定时器访问已释放的对象崩溃
+            // modem_board_deinit();
+            // modem_initialized = false;
+
             modem_connected_flag = false;
             modem_signal_valid = false;
             modem_cached_rssi_dbm = INT_MIN;
