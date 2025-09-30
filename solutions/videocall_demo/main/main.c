@@ -958,6 +958,32 @@ static void beeper_pulse(uint32_t duration_ms)
     esp_timer_start_once(s_beeper_timer, duration_ms * 1000);
 }
 
+// 异步开门任务，避免阻塞蜂鸣器
+static void open_door_task(void *arg)
+{
+    (void)arg;
+    if (iot_client_request_open_door() != ESP_OK) {
+        ESP_LOGW(TAG, "Open door request failed to send");
+    }
+    vTaskDelete(NULL);
+}
+
+// 异步接听任务，避免阻塞蜂鸣器
+static void answer_call_task(void *arg)
+{
+    (void)arg;
+    intercom_ui_handle_answer();
+    vTaskDelete(NULL);
+}
+
+// 异步挂断任务，避免阻塞蜂鸣器
+static void hangup_call_task(void *arg)
+{
+    (void)arg;
+    intercom_ui_handle_hangup();
+    vTaskDelete(NULL);
+}
+
 static void handle_snapshot_secret(void)
 {
     app_backlight_user_activity();
@@ -1015,16 +1041,17 @@ static void touch_keys_on_event(uint8_t code)
             if (call_state == VIDEO_CALL_STATE_CONNECTED) {
                 intercom_ui_handle_open_door();
             }
-            if (iot_client_request_open_door() != ESP_OK) {
-                ESP_LOGW(TAG, "Open door request failed to send");
-            }
+            // 创建异步任务处理网络请求，避免阻塞蜂鸣器
+            xTaskCreate(open_door_task, "open_door", 4096, NULL, 5, NULL);
             s_diag_press_count = 0;
             break;
         case 0x04:
             if (call_state == VIDEO_CALL_STATE_CONNECTED) {
-                intercom_ui_handle_hangup();
+                // 创建异步任务处理挂断，避免阻塞蜂鸣器
+                xTaskCreate(hangup_call_task, "hangup_call", 4096, NULL, 5, NULL);
             } else if (call_state >= VIDEO_CALL_STATE_RINGING) {
-                intercom_ui_handle_answer();
+                // 创建异步任务处理接听，避免阻塞蜂鸣器
+                xTaskCreate(answer_call_task, "answer_call", 4096, NULL, 5, NULL);
             } else {
                 ESP_LOGW(TAG, "Answer ignored: no incoming call");
             }
@@ -1032,7 +1059,8 @@ static void touch_keys_on_event(uint8_t code)
             break;
         case 0x0C:
             if (call_state >= VIDEO_CALL_STATE_RINGING) {
-                intercom_ui_handle_hangup();
+                // 创建异步任务处理挂断，避免阻塞蜂鸣器
+                xTaskCreate(hangup_call_task, "hangup_call", 4096, NULL, 5, NULL);
             } else {
                 ESP_LOGW(TAG, "Hangup ignored: no call in progress");
             }
