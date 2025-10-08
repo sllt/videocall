@@ -17,6 +17,9 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include "esp_sntp.h"
+#include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "argtable3/argtable3.h"
 #include "driver/gpio.h"
 #include "esp_console.h"
@@ -665,6 +668,222 @@ static int volume_status_cli(int argc, char **argv)
     return audio_get_volume();
 }
 
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} http_resp_buf_t;
+
+static esp_err_t sync_time_http_event_handler(esp_http_client_event_t *evt)
+{
+    if (!evt->user_data) {
+        return ESP_OK;
+    }
+    http_resp_buf_t *ctx = (http_resp_buf_t *)evt->user_data;
+    switch (evt->event_id) {
+        case HTTP_EVENT_ON_DATA:
+            if (evt->data_len > 0) {
+                size_t needed = ctx->len + evt->data_len + 1;
+                if (needed > ctx->cap) {
+                    size_t new_cap = ctx->cap ? ctx->cap : 512;
+                    while (new_cap < needed) {
+                        new_cap *= 2;
+                    }
+                    char *tmp = realloc(ctx->buf, new_cap);
+                    if (!tmp) {
+                        ESP_LOGE(TAG, "No memory expanding HTTP buffer");
+                        return ESP_FAIL;
+                    }
+                    ctx->buf = tmp;
+                    ctx->cap = new_cap;
+                }
+                memcpy(ctx->buf + ctx->len, evt->data, evt->data_len);
+                ctx->len += evt->data_len;
+            }
+            break;
+        default:
+            break;
+    }
+    return ESP_OK;
+}
+
+static int sync_time_via_http(void)
+{
+    printf("Trying HTTP time sync...\n");
+
+    http_resp_buf_t resp_buf = { 0 };
+    esp_http_client_config_t config = {
+        .url = "https://webrtc.uu-shequ.com/time",
+        .method = HTTP_METHOD_GET,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 10000,
+        .event_handler = sync_time_http_event_handler,
+        .user_data = &resp_buf,
+    };
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == NULL) {
+        printf("Failed to initialize HTTP client\n");
+        return -1;
+    }
+
+    printf("Connecting to webrtc.uu-shequ.com...\n");
+    esp_err_t err = esp_http_client_perform(client);
+    int status_code = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+
+    printf("HTTP GET Status = %d, response_len = %zu\n", status_code, resp_buf.len);
+
+    if (err == ESP_OK && status_code == 200 && resp_buf.len > 0) {
+        resp_buf.buf[resp_buf.len] = '\0';
+        printf("Response: %s\n", resp_buf.buf);
+
+        // 解析响应: {"code":0,"message":"OK","data":{"timestamp":1759293517,"time":"2025-10-01 12:38:37"}}
+        char *t_str = strstr(resp_buf.buf, "\"timestamp\":");
+        if (!t_str) {
+            t_str = strstr(resp_buf.buf, "\"timestamp\": ");
+        }
+        if (t_str) {
+            // 跳过 "timestamp": 或 "timestamp":
+            t_str = strchr(t_str, ':');
+            if (t_str) {
+                t_str++; // 跳过 ':'
+                while (*t_str == ' ') t_str++; // 跳过空格
+                time_t timestamp = atol(t_str);
+
+                if (timestamp > 1000000000) {  // 验证时间戳合理性
+                    struct timeval tv = {
+                        .tv_sec = timestamp,
+                        .tv_usec = 0
+                    };
+                    settimeofday(&tv, NULL);
+
+                    struct tm timeinfo;
+                    localtime_r(&timestamp, &timeinfo);
+                    char strftime_buf[64];
+                    strftime(strftime_buf, sizeof(strftime_buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+                    printf("Time synced via HTTP: %s\n", strftime_buf);
+                    printf("Timestamp: %ld\n", (long)timestamp);
+
+                    free(resp_buf.buf);
+                    return 0;
+                } else {
+                    printf("Invalid timestamp: %ld\n", (long)timestamp);
+                }
+            }
+        } else {
+            printf("Failed to parse timestamp from response\n");
+        }
+    } else {
+        printf("HTTP GET request failed: %s (0x%x), status=%d\n",
+               esp_err_to_name(err), err, status_code);
+    }
+
+    if (resp_buf.buf) {
+        free(resp_buf.buf);
+    }
+    return -1;
+}
+
+static int sync_time_cli(int argc, char **argv)
+{
+    printf("Syncing time...\n");
+
+    // 首先尝试SNTP
+    printf("Step 1: Trying SNTP...\n");
+
+    // 重新初始化SNTP
+    esp_sntp_stop();
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "ntp.tuna.tsinghua.edu.cn");
+    esp_sntp_setservername(1, "ntp.aliyun.com");
+    esp_sntp_init();
+
+    printf("SNTP sync initiated. Waiting up to 10 seconds...\n");
+
+    // 等待最多10秒看SNTP是否同步
+    int wait_count = 0;
+    while (wait_count < 10) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        wait_count++;
+
+        sntp_sync_status_t sync_status = esp_sntp_get_sync_status();
+
+        if (sync_status == SNTP_SYNC_STATUS_COMPLETED) {
+            time_t now = 0;
+            time(&now);
+            struct tm timeinfo;
+            localtime_r(&now, &timeinfo);
+            char strftime_buf[64];
+            strftime(strftime_buf, sizeof(strftime_buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+            printf("\nTime synced via SNTP: %s\n", strftime_buf);
+            printf("Timestamp: %ld\n", (long)now);
+            return 0;
+        } else if (sync_status == SNTP_SYNC_STATUS_IN_PROGRESS) {
+            printf(".");
+            fflush(stdout);
+        } else {
+            printf("x");
+            fflush(stdout);
+        }
+    }
+
+    printf("\nSNTP sync failed or timeout.\n");
+
+    // SNTP失败，尝试HTTP
+    printf("\nStep 2: Falling back to HTTP time sync...\n");
+    return sync_time_via_http();
+}
+
+static int test_mic_cli(int argc, char **argv)
+{
+    int duration = 3;  // 默认3秒
+    if (argc >= 2) {
+        duration = atoi(argv[1]);
+    }
+    return test_microphone(duration);
+}
+
+static int mic_gain_up_cli(int argc, char **argv)
+{
+    return audio_record_gain_up();
+}
+
+static int mic_gain_down_cli(int argc, char **argv)
+{
+    return audio_record_gain_down();
+}
+
+static int mic_gain_set_cli(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: mic_gain <0-100>\n");
+        return -1;
+    }
+    float gain = atof(argv[1]);
+    return audio_set_record_gain(gain);
+}
+
+static int record_playback_cli(int argc, char **argv)
+{
+    int duration = 3;  // 默认3秒
+    if (argc >= 2) {
+        duration = atoi(argv[1]);
+    }
+    return record_and_playback(duration);
+}
+
+static int noise_gate_cli(int argc, char **argv)
+{
+    if (argc < 2) {
+        return audio_get_noise_gate();
+    }
+    int threshold = atoi(argv[1]);
+    return audio_set_noise_gate(threshold);
+}
+
 static int init_console()
 {
     esp_console_repl_t *repl = NULL;
@@ -819,6 +1038,41 @@ static int init_console()
             .help = "Show current audio volume\r\n",
             .func = volume_status_cli,
         },
+        {
+            .command = "sync_time",
+            .help = "Sync time with NTP server\r\n",
+            .func = sync_time_cli,
+        },
+        {
+            .command = "test_mic",
+            .help = "Test microphone: test_mic [duration_sec] (1-10, default 3)\r\n",
+            .func = test_mic_cli,
+        },
+        {
+            .command = "mic_gain_up",
+            .help = "Increase microphone gain by 5%%\r\n",
+            .func = mic_gain_up_cli,
+        },
+        {
+            .command = "mic_gain_down",
+            .help = "Decrease microphone gain by 5%%\r\n",
+            .func = mic_gain_down_cli,
+        },
+        {
+            .command = "mic_gain",
+            .help = "Set microphone gain: mic_gain <0-100>\r\n",
+            .func = mic_gain_set_cli,
+        },
+        {
+            .command = "rec_play",
+            .help = "Record and playback: rec_play [duration_sec] (1-10, default 3)\r\n",
+            .func = record_playback_cli,
+        },
+        {
+            .command = "noise_gate",
+            .help = "Noise gate: noise_gate [threshold] (0=off, 200-800 recommended)\r\n",
+            .func = noise_gate_cli,
+        },
     };
     for (int i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));
@@ -902,6 +1156,10 @@ static int network_event_handler(bool connected)
 
 static esp_timer_handle_t s_beeper_timer = NULL;
 
+// 嵌入按键音文件
+extern const uint8_t beep_sound_start[] asm("_binary_beep_aac_start");
+extern const uint8_t beep_sound_end[] asm("_binary_beep_aac_end");
+
 static void beeper_stop_cb(void *arg)
 {
     (void)arg;
@@ -950,12 +1208,27 @@ static void beeper_pulse(uint32_t duration_ms)
     if (!sound_control_is_enabled()) {
         return;
     }
-    if (!s_beeper_timer) {
+
+    // Check if WebRTC call is active to avoid audio sample rate conflict
+    video_call_state_t state = video_call_get_state();
+    if (state >= VIDEO_CALL_STATE_RINGING) {
+        ESP_LOGD(TAG, "Skipping beep sound - call in progress (state=%d)", state);
         return;
     }
-    gpio_set_level(BEEPER_GPIO, 0);
-    esp_timer_stop(s_beeper_timer);
-    esp_timer_start_once(s_beeper_timer, duration_ms * 1000);
+
+    // 播放音频文件按键音
+    int size = (int)(beep_sound_end - beep_sound_start);
+    if (size > 0) {
+        play_music(beep_sound_start, size, 0);
+    } else {
+        // 如果音频文件不存在，降级使用GPIO蜂鸣器
+        if (!s_beeper_timer) {
+            return;
+        }
+        gpio_set_level(BEEPER_GPIO, 0);
+        esp_timer_stop(s_beeper_timer);
+        esp_timer_start_once(s_beeper_timer, duration_ms * 1000);
+    }
 }
 
 // 异步开门任务，避免阻塞蜂鸣器
@@ -1076,6 +1349,29 @@ static void touch_keys_on_event(uint8_t code)
 void app_main(void)
 {
     esp_log_level_set("*", ESP_LOG_INFO);
+
+    // Check for factory reset button (GPIO 2) held during boot
+    gpio_config_t factory_reset_gpio_cfg = {
+        .pin_bit_mask = (1ULL << PHYSICAL_BUTTON_GPIO_0),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&factory_reset_gpio_cfg);
+    vTaskDelay(pdMS_TO_TICKS(50)); // Wait for GPIO to stabilize
+
+    int gpio_level = gpio_get_level(PHYSICAL_BUTTON_GPIO_0);
+    if (gpio_level == 0) {  // Button pressed (active low)
+        ESP_LOGW(TAG, "Factory reset button (GPIO %d) held during boot - erasing NVS", PHYSICAL_BUTTON_GPIO_0);
+        esp_err_t erase_err = nvs_flash_erase();
+        if (erase_err == ESP_OK) {
+            ESP_LOGI(TAG, "NVS erased successfully, continuing boot");
+        } else {
+            ESP_LOGE(TAG, "Failed to erase NVS: %s", esp_err_to_name(erase_err));
+        }
+    }
+
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());

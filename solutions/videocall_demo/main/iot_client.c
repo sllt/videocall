@@ -887,6 +887,13 @@ static void ensure_alarm_worker(void)
 
 static void play_open_door_success_sound(void)
 {
+    // Check if WebRTC call is active to avoid audio sample rate conflict
+    video_call_state_t state = video_call_get_state();
+    if (state >= VIDEO_CALL_STATE_RINGING) {
+        ESP_LOGI(TAG, "Skipping door sound - call in progress (state=%d)", state);
+        return;
+    }
+
     int size = (int)(door_sound_end - door_sound_start);
     if (size <= 0) {
         ESP_LOGW(TAG, "Door sound asset missing");

@@ -3,6 +3,7 @@
 // LVGL version: 8.3.11
 // Project name: Smart_Gadget
 
+#include <stdio.h>
 #include "../ui.h"
 #include "esp_log.h"
 
@@ -17,6 +18,34 @@ extern void intercom_ui_handle_open_door(void);
 static lv_obj_t *video_layer = NULL;
 static lv_obj_t *video_status_label = NULL;
 static bool video_display_active = false;
+
+// 通话倒计时相关
+static lv_obj_t *call_timer_label = NULL;
+static lv_timer_t *call_timer = NULL;
+static int call_remaining_seconds = 0;
+
+/**
+ * @brief 倒计时定时器回调
+ */
+static void call_timer_callback(lv_timer_t *timer)
+{
+    LV_UNUSED(timer);
+
+    if (call_remaining_seconds > 0) {
+        call_remaining_seconds--;
+
+        if (call_timer_label) {
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%d", call_remaining_seconds);
+            lv_label_set_text(call_timer_label, buf);
+        }
+
+        if (call_remaining_seconds == 0) {
+            ESP_LOGI(TAG, "Call timer expired, hanging up");
+            intercom_ui_handle_hangup();
+        }
+    }
+}
 
 /**
  * @brief 创建视频显示图层
@@ -68,6 +97,14 @@ void ui_set_video_display_active(bool active)
         lv_label_set_text(video_status_label, "视频已断开");
         lv_obj_clear_flag(video_status_label, LV_OBJ_FLAG_HIDDEN);
         ESP_LOGI(TAG, "Video display deactivated");
+
+        // 停止倒计时
+        if (call_timer) {
+            lv_timer_pause(call_timer);
+        }
+        if (call_timer_label) {
+            lv_obj_add_flag(call_timer_label, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 }
 
@@ -138,6 +175,7 @@ void ui_SquarelineDemoCall_screen_init(void)
     lv_obj_set_style_text_opa(ui_SquarelineDemoCall_Small_label_Incoming, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_add_flag(ui_SquarelineDemoCall_Small_label_Incoming, LV_OBJ_FLAG_HIDDEN);
 
+    /* 暂时隐藏挂断按钮 (左侧红色按钮)
     ui_SquarelineDemoCall_Panel_Call_Incon1 = lv_obj_create(ui_SquarelineDemoCall);
     lv_obj_set_width(ui_SquarelineDemoCall_Panel_Call_Incon1, 60);
     lv_obj_set_height(ui_SquarelineDemoCall_Panel_Call_Incon1, 60);
@@ -171,7 +209,9 @@ void ui_SquarelineDemoCall_screen_init(void)
     lv_obj_add_flag(ui_SquarelineDemoCall_Image_Phone1, LV_OBJ_FLAG_ADV_HITTEST);     /// Flags
     lv_obj_clear_flag(ui_SquarelineDemoCall_Image_Phone1, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
     lv_img_set_angle(ui_SquarelineDemoCall_Image_Phone1, 1360);
+    */
 
+    /* 暂时隐藏接听按钮 (右侧绿色按钮)
     ui_SquarelineDemoCall_Panel_Call_Incon2 = lv_obj_create(ui_SquarelineDemoCall);
     lv_obj_set_width(ui_SquarelineDemoCall_Panel_Call_Incon2, 60);
     lv_obj_set_height(ui_SquarelineDemoCall_Panel_Call_Incon2, 60);
@@ -204,7 +244,9 @@ void ui_SquarelineDemoCall_screen_init(void)
     lv_obj_set_align(ui_SquarelineDemoCall_Image_Phone2, LV_ALIGN_CENTER);
     lv_obj_add_flag(ui_SquarelineDemoCall_Image_Phone2, LV_OBJ_FLAG_ADV_HITTEST);     /// Flags
     lv_obj_clear_flag(ui_SquarelineDemoCall_Image_Phone2, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
+    */
 
+    /* 暂时隐藏开门按钮 (中间蓝色按钮)
     // 开门按钮
     ui_SquarelineDemoCall_Panel_Door_Button = lv_obj_create(ui_SquarelineDemoCall);
     lv_obj_set_width(ui_SquarelineDemoCall_Panel_Door_Button, 60);
@@ -238,9 +280,18 @@ void ui_SquarelineDemoCall_screen_init(void)
     lv_obj_set_align(ui_SquarelineDemoCall_Image_Door, LV_ALIGN_CENTER);
     lv_obj_add_flag(ui_SquarelineDemoCall_Image_Door, LV_OBJ_FLAG_ADV_HITTEST);     /// Flags
     lv_obj_clear_flag(ui_SquarelineDemoCall_Image_Door, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
+    */
 
     // 创建视频Canvas替换原来的头像显示
     create_video_layer(ui_SquarelineDemoCall);
+
+    // 创建倒计时标签 (右上角，避开网络信号图标)
+    call_timer_label = lv_label_create(ui_SquarelineDemoCall);
+    lv_label_set_text(call_timer_label, "16");
+    lv_obj_set_style_text_color(call_timer_label, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);  // 白色
+    lv_obj_set_style_text_font(call_timer_label, &ui_demo_font_Number, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_align(call_timer_label, LV_ALIGN_TOP_LEFT, 80, 5);  // 左上角往右移
+    lv_obj_add_flag(call_timer_label, LV_OBJ_FLAG_HIDDEN);  // 初始隐藏
 
     // 注释掉原来的头像显示代码
     /*
@@ -305,13 +356,22 @@ void ui_call_show_pre_connect_layout(void)
 {
     set_obj_visible(ui_SquarelineDemoCall_Small_label_Elena, true);
     set_obj_visible(ui_SquarelineDemoCall_Small_label_Incoming, true);
-    set_obj_visible(ui_SquarelineDemoCall_Panel_Call_Incon2, true);
-    set_obj_visible(ui_SquarelineDemoCall_Panel_Door_Button, true);
-    if (ui_SquarelineDemoCall_Panel_Door_Button) {
-        lv_obj_set_x(ui_SquarelineDemoCall_Panel_Door_Button, 0);
+    // 暂时注释掉按钮显示
+    // set_obj_visible(ui_SquarelineDemoCall_Panel_Call_Incon2, true);
+    // set_obj_visible(ui_SquarelineDemoCall_Panel_Door_Button, true);
+    // if (ui_SquarelineDemoCall_Panel_Door_Button) {
+    //     lv_obj_set_x(ui_SquarelineDemoCall_Panel_Door_Button, 0);
+    // }
+    // if (ui_SquarelineDemoCall_Image_Phone2) {
+    //     lv_img_set_src(ui_SquarelineDemoCall_Image_Phone2, &ui_demo_img_phone_png);
+    // }
+
+    // 停止倒计时
+    if (call_timer) {
+        lv_timer_pause(call_timer);
     }
-    if (ui_SquarelineDemoCall_Image_Phone2) {
-        lv_img_set_src(ui_SquarelineDemoCall_Image_Phone2, &ui_demo_img_phone_png);
+    if (call_timer_label) {
+        lv_obj_add_flag(call_timer_label, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -319,10 +379,26 @@ void ui_call_show_in_call_layout(void)
 {
     set_obj_visible(ui_SquarelineDemoCall_Small_label_Elena, false);
     set_obj_visible(ui_SquarelineDemoCall_Small_label_Incoming, false);
-    set_obj_visible(ui_SquarelineDemoCall_Panel_Call_Incon2, false);
-    set_obj_visible(ui_SquarelineDemoCall_Panel_Door_Button, true);
-    if (ui_SquarelineDemoCall_Panel_Door_Button) {
-        lv_obj_set_x(ui_SquarelineDemoCall_Panel_Door_Button, 90);
+    // 暂时注释掉按钮显示
+    // set_obj_visible(ui_SquarelineDemoCall_Panel_Call_Incon2, false);
+    // set_obj_visible(ui_SquarelineDemoCall_Panel_Door_Button, true);
+    // if (ui_SquarelineDemoCall_Panel_Door_Button) {
+    //     lv_obj_set_x(ui_SquarelineDemoCall_Panel_Door_Button, 90);
+    // }
+
+    // 启动倒计时
+    call_remaining_seconds = 16;
+    if (call_timer_label) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d", call_remaining_seconds);
+        lv_label_set_text(call_timer_label, buf);
+        lv_obj_clear_flag(call_timer_label, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    if (!call_timer) {
+        call_timer = lv_timer_create(call_timer_callback, 1000, NULL);
+    } else {
+        lv_timer_resume(call_timer);
     }
 }
 

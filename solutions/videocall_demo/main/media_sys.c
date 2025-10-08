@@ -29,6 +29,8 @@
 #include "esp_capture_defaults.h"
 #include "esp_capture.h"
 #include "esp_capture_sink.h"
+#include "esp_capture_advance.h"
+#include "esp_gmf_alc.h"
 #include "esp_codec_dev.h"
 
 #define TAG "MEDIA_SYS"
@@ -138,31 +140,90 @@ static esp_capture_video_src_if_t *create_video_source(void)
     return NULL;
 }
 
+static esp_capture_err_t custom_audio_pipe_event_cb(esp_capture_event_t event, void *ctx)
+{
+    if (event == ESP_CAPTURE_EVENT_AUDIO_PIPELINE_BUILT) {
+        ESP_LOGI(TAG, "Audio pipeline built (ALC/EQ can be tuned here)");
+    }
+    return ESP_CAPTURE_ERR_OK;
+}
+
 static int build_capture_system(void)
 {
     capture_sys.capture_handle = NULL;
-    capture_sys.vid_src = create_video_source();
-    if (capture_sys.vid_src == NULL) {
-        ESP_LOGW(TAG, "Video source not detected, capture path disabled");
-        return 0;
+
+    // 只创建音频采集，不采集视频
+    capture_sys.vid_src = NULL;
+    ESP_LOGI(TAG, "Video capture disabled, audio only mode");
+
+    // 优先尝试带AEC（回声消除）的音频源，失败则回退到普通音频源
+    esp_codec_dev_handle_t record_handle = get_record_handle();
+    if (!record_handle) {
+        ESP_LOGE(TAG, "Record handle is NULL");
+        return -1;
     }
 
-    esp_capture_audio_dev_src_cfg_t codec_cfg = {
-        .record_handle = get_record_handle(),
-    };
-    capture_sys.aud_src = esp_capture_new_audio_dev_src(&codec_cfg);
+#if CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S3
+    do {
+        esp_capture_audio_aec_src_cfg_t aec_cfg = { 0 };
+        // 单麦克风布局；如后续接入回参考通道可设置为 "MR" 等
+        aec_cfg.mic_layout = "M";
+        aec_cfg.record_handle = record_handle;
+        aec_cfg.channel = 1;         // 单通道
+        aec_cfg.channel_mask = 0x1;  // 选择第0声道
+        capture_sys.aud_src = (esp_capture_audio_src_if_t *)esp_capture_new_audio_aec_src(&aec_cfg);
+        if (capture_sys.aud_src) {
+            ESP_LOGI(TAG, "Using AEC audio source");
+            break;
+        }
+        ESP_LOGW(TAG, "AEC audio source unavailable, falling back to raw device source");
+    } while (0);
+#endif
+
+    if (capture_sys.aud_src == NULL) {
+        esp_capture_audio_dev_src_cfg_t codec_cfg = {
+            .record_handle = record_handle,
+        };
+        capture_sys.aud_src = esp_capture_new_audio_dev_src(&codec_cfg);
+    }
     RET_ON_NULL(capture_sys.aud_src, -1);
-    // Create capture system
+
+    // Create capture system (audio only)
     esp_capture_cfg_t cfg = {
         .sync_mode = ESP_CAPTURE_SYNC_MODE_AUDIO,
         .audio_src = capture_sys.aud_src,
-        .video_src = capture_sys.vid_src,
+        .video_src = NULL,  // 不采集视频
     };
     if (esp_capture_open(&cfg, &capture_sys.capture_handle) != ESP_CAPTURE_ERR_OK) {
         ESP_LOGE(TAG, "Failed to open capture pipeline");
         capture_sys.capture_handle = NULL;
         return -1;
     }
+
+    // 注册ALC自动电平控制到音频处理池，降低环境底噪对远端感知
+    do {
+        esp_gmf_element_handle_t alc_hd = NULL;
+        esp_ae_alc_cfg_t alc_cfg = DEFAULT_ESP_GMF_ALC_CONFIG();
+        if (esp_gmf_alc_init(&alc_cfg, &alc_hd) == ESP_GMF_ERR_OK && alc_hd) {
+            esp_capture_err_t reg_ret = esp_capture_register_element(capture_sys.capture_handle,
+                                                                     ESP_CAPTURE_STREAM_TYPE_AUDIO, alc_hd);
+            if (reg_ret == ESP_CAPTURE_ERR_OK) {
+                // 可根据需要调整初始增益（单位dB，负值衰减）
+                (void)esp_gmf_alc_set_gain(alc_hd, 0, -3);
+                ESP_LOGI(TAG, "ALC element registered (initial gain -3dB)");
+            } else {
+                // 交由capture销毁
+                ESP_LOGW(TAG, "Failed to register ALC element (%d)", reg_ret);
+            }
+        } else {
+            ESP_LOGW(TAG, "Failed to init ALC element");
+        }
+    } while (0);
+
+    // 可选：设置事件回调，管线构建完成时进一步微调
+    (void)esp_capture_set_event_cb(capture_sys.capture_handle, custom_audio_pipe_event_cb, NULL);
+
+    ESP_LOGI(TAG, "Audio capture system initialized successfully");
     return 0;
 }
 
@@ -382,7 +443,11 @@ int stop_music(void)
 
 // 音量控制相关函数
 static float current_playback_volume = 70.0f;  // 默认播放音量70%
-static float current_record_gain = 50.0f;     // 默认录音增益50%
+static float current_record_gain = 20.0f;     // 默认录音增益20%（降低以避免削波）
+
+// 噪声门限参数
+static int noise_gate_threshold = 0;  // 0表示禁用，>0表示启用（建议200-800）
+static bool noise_gate_enabled = false;
 
 #define AUDIO_SETTINGS_NAMESPACE "audio-set"
 #define AUDIO_VOL_KEY            "out_vol"
@@ -441,6 +506,8 @@ static void audio_settings_load(void)
     }
     nvs_close(handle);
     s_volume_loaded = true;
+
+    // 应用播放音量
     esp_codec_dev_handle_t playback_handle = get_playback_handle();
     if (playback_handle) {
         esp_err_t set_ret = esp_codec_dev_set_out_vol(playback_handle, current_playback_volume);
@@ -449,6 +516,19 @@ static void audio_settings_load(void)
         }
     } else {
         ESP_LOGW(TAG, "Playback handle not ready when restoring volume");
+    }
+
+    // 应用录音增益（防止削波失真）
+    esp_codec_dev_handle_t record_handle = get_record_handle();
+    if (record_handle) {
+        esp_err_t set_ret = esp_codec_dev_set_in_gain(record_handle, current_record_gain);
+        if (set_ret == ESP_OK) {
+            ESP_LOGI(TAG, "Set record gain to %.1f%%", current_record_gain);
+        } else {
+            ESP_LOGW(TAG, "Fail to set record gain: %s", esp_err_to_name(set_ret));
+        }
+    } else {
+        ESP_LOGW(TAG, "Record handle not ready when setting gain");
     }
 }
 
@@ -566,4 +646,439 @@ int audio_volume_cycle(void)
     ESP_LOGI(TAG, "Volume cycled to %.1f%%", current_playback_volume);
     audio_settings_store();
     return (int)current_playback_volume;
+}
+
+int audio_record_gain_up(void)
+{
+    audio_settings_load();
+    esp_codec_dev_handle_t record_handle = get_record_handle();
+    if (record_handle == NULL) {
+        ESP_LOGE(TAG, "Failed to get record handle");
+        return -1;
+    }
+
+    current_record_gain += 5.0f;
+    if (current_record_gain > 100.0f) {
+        current_record_gain = 100.0f;
+    }
+
+    esp_err_t ret = esp_codec_dev_set_in_gain(record_handle, current_record_gain);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "Record gain increased to %.1f%%", current_record_gain);
+    } else {
+        ESP_LOGE(TAG, "Failed to set record gain: %s", esp_err_to_name(ret));
+        return -1;
+    }
+    return 0;
+}
+
+int audio_record_gain_down(void)
+{
+    audio_settings_load();
+    esp_codec_dev_handle_t record_handle = get_record_handle();
+    if (record_handle == NULL) {
+        ESP_LOGE(TAG, "Failed to get record handle");
+        return -1;
+    }
+
+    current_record_gain -= 5.0f;
+    if (current_record_gain < 0.0f) {
+        current_record_gain = 0.0f;
+    }
+
+    esp_err_t ret = esp_codec_dev_set_in_gain(record_handle, current_record_gain);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "Record gain decreased to %.1f%%", current_record_gain);
+    } else {
+        ESP_LOGE(TAG, "Failed to set record gain: %s", esp_err_to_name(ret));
+        return -1;
+    }
+    return 0;
+}
+
+int audio_set_record_gain(float gain)
+{
+    audio_settings_load();
+    esp_codec_dev_handle_t record_handle = get_record_handle();
+    if (record_handle == NULL) {
+        ESP_LOGE(TAG, "Failed to get record handle");
+        return -1;
+    }
+
+    if (gain < 0.0f) {
+        gain = 0.0f;
+    }
+    if (gain > 100.0f) {
+        gain = 100.0f;
+    }
+
+    esp_err_t ret = esp_codec_dev_set_in_gain(record_handle, gain);
+    if (ret == ESP_OK) {
+        current_record_gain = gain;
+        ESP_LOGI(TAG, "Record gain set to %.1f%%", current_record_gain);
+    } else {
+        ESP_LOGE(TAG, "Failed to set record gain: %s", esp_err_to_name(ret));
+        return -1;
+    }
+    return 0;
+}
+
+// G.711 A-law解码表（仅用于幅度检测）
+static int16_t alaw_to_linear(uint8_t alaw)
+{
+    alaw ^= 0x55;
+    int16_t t = (alaw & 0x0f) << 4;
+    int16_t seg = (alaw & 0x70) >> 4;
+
+    switch (seg) {
+        case 0: t += 8; break;
+        case 1: t += 0x108; break;
+        default: t += 0x108; t <<= seg - 1;
+    }
+
+    return (alaw & 0x80) ? t : -t;
+}
+
+// 设置噪声门限
+int audio_set_noise_gate(int threshold)
+{
+    if (threshold < 0) {
+        threshold = 0;
+    }
+    if (threshold > 10000) {
+        threshold = 10000;
+    }
+
+    noise_gate_threshold = threshold;
+    noise_gate_enabled = (threshold > 0);
+
+    if (noise_gate_enabled) {
+        ESP_LOGI(TAG, "Noise gate enabled, threshold: %d", noise_gate_threshold);
+    } else {
+        ESP_LOGI(TAG, "Noise gate disabled");
+    }
+
+    return 0;
+}
+
+// 获取噪声门限状态
+int audio_get_noise_gate(void)
+{
+    ESP_LOGI(TAG, "Noise gate: %s, threshold: %d",
+             noise_gate_enabled ? "enabled" : "disabled",
+             noise_gate_threshold);
+    return noise_gate_threshold;
+}
+
+// 应用噪声门限到G.711A数据
+static void apply_noise_gate_g711a(uint8_t *data, int size)
+{
+    if (!noise_gate_enabled || noise_gate_threshold == 0) {
+        return;
+    }
+
+    for (int i = 0; i < size; i++) {
+        // 解码为线性值检查幅度
+        int16_t linear = alaw_to_linear(data[i]);
+        int amplitude = abs(linear);
+
+        // 低于阈值时输出静音
+        if (amplitude < noise_gate_threshold) {
+            data[i] = 0xD5;  // G.711A静音值
+        }
+    }
+}
+
+// 应用噪声门限到PCM数据
+static void apply_noise_gate_pcm(int16_t *data, int sample_count)
+{
+    if (!noise_gate_enabled || noise_gate_threshold == 0) {
+        return;
+    }
+
+    for (int i = 0; i < sample_count; i++) {
+        int amplitude = abs(data[i]);
+
+        // 低于阈值时输出静音
+        if (amplitude < noise_gate_threshold) {
+            data[i] = 0;
+        }
+    }
+}
+
+// 麦克风测试：录制音频并输出到日志
+int test_microphone(int duration_sec)
+{
+    if (capture_sys.capture_handle == NULL) {
+        ESP_LOGE(TAG, "Capture system not initialized");
+        return -1;
+    }
+
+    if (duration_sec < 1 || duration_sec > 10) {
+        ESP_LOGE(TAG, "Duration must be between 1-10 seconds");
+        return -1;
+    }
+
+    ESP_LOGI(TAG, "Starting microphone test for %d seconds...", duration_sec);
+
+    // 设置音频采集参数（原始PCM，用于测试）
+    esp_capture_sink_cfg_t sink_cfg = {
+        .audio_info = {
+            .format_id = ESP_CAPTURE_FMT_ID_PCM,  // 原始PCM格式
+            .sample_rate = 8000,
+            .channel = 1,
+            .bits_per_sample = 16,
+        },
+        .video_info = {
+            .format_id = ESP_CAPTURE_FMT_ID_NONE,  // 不采集视频
+        },
+    };
+
+    // 创建采集路径
+    esp_capture_sink_handle_t test_capture = NULL;
+    if (esp_capture_sink_setup(capture_sys.capture_handle, 0, &sink_cfg, &test_capture) != ESP_CAPTURE_ERR_OK) {
+        ESP_LOGE(TAG, "Failed to setup capture sink for test");
+        return -1;
+    }
+
+    // 启动采集
+    esp_capture_sink_enable(test_capture, ESP_CAPTURE_RUN_MODE_ALWAYS);
+    esp_capture_start(capture_sys.capture_handle);
+
+    // 统计信息
+    uint32_t total_frames = 0;
+    uint32_t total_bytes = 0;
+    int16_t max_amplitude = 0;
+    int16_t min_amplitude = 0;
+    uint64_t sum_amplitude = 0;
+    uint32_t clipping_samples = 0;  // 削波样本计数
+
+    // 高通滤波器参数 (简单的一阶IIR滤波器)
+    float alpha = 0.95f;  // 滤波系数（截止频率约100Hz）
+    int32_t prev_input = 0;
+    int32_t prev_output = 0;
+
+    uint32_t start_time = (uint32_t)(esp_timer_get_time() / 1000);
+    uint32_t test_duration_ms = duration_sec * 1000;
+
+    ESP_LOGI(TAG, "Recording... Please speak into the microphone");
+
+    while ((uint32_t)(esp_timer_get_time() / 1000) < start_time + test_duration_ms) {
+        esp_capture_stream_frame_t frame = {
+            .stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO,
+        };
+
+        if (esp_capture_sink_acquire_frame(test_capture, &frame, true) == ESP_CAPTURE_ERR_OK) {
+            total_frames++;
+            total_bytes += frame.size;
+
+            // 分析音频幅度
+            int16_t *samples = (int16_t *)frame.data;
+            int sample_count = frame.size / 2;
+
+            for (int i = 0; i < sample_count; i++) {
+                int16_t sample = samples[i];
+
+                // 检测削波
+                if (sample >= 32700 || sample <= -32700) {
+                    clipping_samples++;
+                }
+
+                // 应用高通滤波器（移除直流和低频噪声）
+                int32_t filtered = (int32_t)(alpha * (prev_output + sample - prev_input));
+                prev_input = sample;
+                prev_output = filtered;
+
+                // 限幅防止溢出
+                if (filtered > 32767) filtered = 32767;
+                if (filtered < -32768) filtered = -32768;
+                int16_t filtered_sample = (int16_t)filtered;
+
+                if (filtered_sample > max_amplitude) max_amplitude = filtered_sample;
+                if (filtered_sample < min_amplitude) min_amplitude = filtered_sample;
+                sum_amplitude += abs(filtered_sample);
+            }
+
+            esp_capture_sink_release_frame(test_capture, &frame);
+        }
+        media_lib_thread_sleep(10);
+    }
+
+    // 停止采集
+    esp_capture_stop(capture_sys.capture_handle);
+
+    // 输出测试结果
+    ESP_LOGI(TAG, "=== Microphone Test Results ===");
+    ESP_LOGI(TAG, "Duration: %d seconds", duration_sec);
+    ESP_LOGI(TAG, "Total frames: %lu", (unsigned long)total_frames);
+    ESP_LOGI(TAG, "Total bytes: %lu", (unsigned long)total_bytes);
+    ESP_LOGI(TAG, "Bytes/sec: %lu", (unsigned long)(total_bytes / duration_sec));
+
+    if (total_frames > 0) {
+        int avg_amplitude = (int)(sum_amplitude / (total_bytes / 2));
+        float clipping_percent = (float)clipping_samples * 100.0f / (total_bytes / 2);
+
+        ESP_LOGI(TAG, "Max amplitude: %d", max_amplitude);
+        ESP_LOGI(TAG, "Min amplitude: %d", min_amplitude);
+        ESP_LOGI(TAG, "Avg amplitude: %d", avg_amplitude);
+        ESP_LOGI(TAG, "Clipping samples: %lu (%.2f%%)", (unsigned long)clipping_samples, clipping_percent);
+
+        // 计算信噪比估计
+        int peak_signal = (max_amplitude > -min_amplitude) ? max_amplitude : -min_amplitude;
+        if (avg_amplitude > 0) {
+            float snr_estimate = (float)peak_signal / avg_amplitude;
+            ESP_LOGI(TAG, "SNR estimate: %.1f:1", snr_estimate);
+        }
+
+        if (clipping_percent > 1.0f) {
+            ESP_LOGW(TAG, "⚠ High clipping detected (%.1f%%) - reduce gain!", clipping_percent);
+        } else if (max_amplitude > 100 || min_amplitude < -100) {
+            ESP_LOGI(TAG, "✓ Microphone is working - detected audio signal");
+        } else {
+            ESP_LOGW(TAG, "⚠ Low signal detected - microphone may not be working properly");
+        }
+    } else {
+        ESP_LOGE(TAG, "✗ No audio frames captured - microphone failure!");
+    }
+    ESP_LOGI(TAG, "===============================");
+
+    return 0;
+}
+
+// 录制并播放音频（用于测试麦克风+扬声器）
+int record_and_playback(int duration_sec)
+{
+    if (capture_sys.capture_handle == NULL) {
+        ESP_LOGE(TAG, "Capture system not initialized");
+        return -1;
+    }
+    if (player_sys.player == NULL) {
+        ESP_LOGE(TAG, "Player system not initialized");
+        return -1;
+    }
+
+    if (duration_sec < 1 || duration_sec > 10) {
+        ESP_LOGE(TAG, "Duration must be between 1-10 seconds");
+        return -1;
+    }
+
+    ESP_LOGI(TAG, "=== Record and Playback Test ===");
+    ESP_LOGI(TAG, "Recording for %d seconds...", duration_sec);
+
+    // 设置音频采集参数（G.711A，与WebRTC一致）
+    esp_capture_sink_cfg_t sink_cfg = {
+        .audio_info = {
+            .format_id = ESP_CAPTURE_FMT_ID_G711A,
+            .sample_rate = 8000,
+            .channel = 1,
+            .bits_per_sample = 16,
+        },
+        .video_info = {
+            .format_id = ESP_CAPTURE_FMT_ID_NONE,
+        },
+    };
+
+    // 创建采集路径
+    esp_capture_sink_handle_t record_path = NULL;
+    if (esp_capture_sink_setup(capture_sys.capture_handle, 0, &sink_cfg, &record_path) != ESP_CAPTURE_ERR_OK) {
+        ESP_LOGE(TAG, "Failed to setup capture sink");
+        return -1;
+    }
+
+    // 分配录音缓冲区（8kHz * 1字节G711 * 时长）
+    int buffer_size = 8000 * duration_sec;
+    uint8_t *audio_buffer = malloc(buffer_size);
+    if (!audio_buffer) {
+        ESP_LOGE(TAG, "Failed to allocate audio buffer");
+        return -1;
+    }
+
+    // 启动采集
+    esp_capture_sink_enable(record_path, ESP_CAPTURE_RUN_MODE_ALWAYS);
+    esp_capture_start(capture_sys.capture_handle);
+
+    // 录音
+    int recorded_bytes = 0;
+    uint32_t start_time = (uint32_t)(esp_timer_get_time() / 1000);
+    uint32_t record_duration_ms = duration_sec * 1000;
+
+    while ((uint32_t)(esp_timer_get_time() / 1000) < start_time + record_duration_ms) {
+        esp_capture_stream_frame_t frame = {
+            .stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO,
+        };
+
+        if (esp_capture_sink_acquire_frame(record_path, &frame, true) == ESP_CAPTURE_ERR_OK) {
+            int copy_size = frame.size;
+            if (recorded_bytes + copy_size > buffer_size) {
+                copy_size = buffer_size - recorded_bytes;
+            }
+            if (copy_size > 0) {
+                memcpy(audio_buffer + recorded_bytes, frame.data, copy_size);
+                recorded_bytes += copy_size;
+            }
+            esp_capture_sink_release_frame(record_path, &frame);
+        }
+        media_lib_thread_sleep(10);
+    }
+
+    // 停止采集
+    esp_capture_stop(capture_sys.capture_handle);
+
+    ESP_LOGI(TAG, "Recorded %d bytes", recorded_bytes);
+
+    // 应用噪声门限
+    if (noise_gate_enabled) {
+        ESP_LOGI(TAG, "Applying noise gate (threshold: %d)...", noise_gate_threshold);
+        apply_noise_gate_g711a(audio_buffer, recorded_bytes);
+    }
+
+    ESP_LOGI(TAG, "Playing back...");
+
+    // 播放录音
+    av_render_audio_info_t render_aud_info = {
+        .codec = AV_RENDER_AUDIO_CODEC_G711A,
+        .sample_rate = 8000,
+        .channel = 1,
+    };
+    av_render_add_audio_stream(player_sys.player, &render_aud_info);
+
+    // 分帧播放（每次80字节 = 10ms @ 8kHz）
+    int pos = 0;
+    while (pos < recorded_bytes) {
+        int frame_size = 80;
+        if (pos + frame_size > recorded_bytes) {
+            frame_size = recorded_bytes - pos;
+        }
+
+        av_render_audio_data_t audio_data = {
+            .data = audio_buffer + pos,
+            .size = frame_size,
+        };
+
+        int ret = av_render_add_audio_data(player_sys.player, &audio_data);
+        if (ret != 0) {
+            ESP_LOGE(TAG, "Failed to play audio");
+            break;
+        }
+
+        pos += frame_size;
+        media_lib_thread_sleep(10);
+    }
+
+    // 等待播放完成
+    ESP_LOGI(TAG, "Waiting for playback to finish...");
+    av_render_fifo_stat_t stat = { 0 };
+    while (1) {
+        av_render_get_audio_fifo_level(player_sys.player, &stat);
+        if (stat.data_size == 0) {
+            break;
+        }
+        media_lib_thread_sleep(50);
+    }
+
+    av_render_reset(player_sys.player);
+    free(audio_buffer);
+
+    ESP_LOGI(TAG, "=== Test Complete ===");
+    return 0;
 }

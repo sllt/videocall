@@ -68,20 +68,16 @@ static void volume_panel_async_cb(void *user_data)
     if (!s_volume_panel) {
         s_volume_panel = lv_obj_create(lv_layer_top());
         lv_obj_remove_style_all(s_volume_panel);
-        lv_obj_set_size(s_volume_panel, 260, 86);
+        lv_obj_set_size(s_volume_panel, 240, 50);  // 缩小高度，只显示进度条
         lv_obj_set_style_bg_color(s_volume_panel, lv_color_hex(0x202020), 0);
         lv_obj_set_style_bg_opa(s_volume_panel, LV_OPA_80, 0);
         lv_obj_set_style_radius(s_volume_panel, 12, 0);
-        lv_obj_set_style_pad_hor(s_volume_panel, 12, 0);
+        lv_obj_set_style_pad_hor(s_volume_panel, 20, 0);
         lv_obj_set_style_pad_ver(s_volume_panel, 12, 0);
         lv_obj_set_align(s_volume_panel, LV_ALIGN_BOTTOM_MID);
         lv_obj_set_y(s_volume_panel, -60);
 
-        lv_obj_t *icon = lv_img_create(s_volume_panel);
-        lv_img_set_src(icon, &icons8_audio_50);
-        lv_obj_set_size(icon, 32, 32);
-        lv_img_set_zoom(icon, (uint16_t)(LV_IMG_ZOOM_NONE * 32 / 50.0f));
-        lv_obj_align(icon, LV_ALIGN_LEFT_MID, 8, -4);
+        // 删除音频图标，只保留进度条
 
         s_volume_bar = lv_bar_create(s_volume_panel);
         lv_bar_set_range(s_volume_bar, 0, 100);
@@ -91,7 +87,7 @@ static void volume_panel_async_cb(void *user_data)
         lv_obj_set_style_bg_opa(s_volume_bar, LV_OPA_60, LV_PART_MAIN);
         lv_obj_set_style_bg_color(s_volume_bar, lv_palette_main(LV_PALETTE_LIGHT_BLUE), LV_PART_INDICATOR);
         lv_obj_set_style_bg_opa(s_volume_bar, LV_OPA_100, LV_PART_INDICATOR);
-        lv_obj_align_to(s_volume_bar, icon, LV_ALIGN_OUT_RIGHT_MID, 20, 0);
+        lv_obj_align(s_volume_bar, LV_ALIGN_CENTER, 0, 0);  // 居中对齐
 
         s_volume_timer = lv_timer_create(volume_panel_hide_cb, 1200, NULL);
         lv_timer_pause(s_volume_timer);
@@ -158,7 +154,7 @@ static void intercom_ui_dispatch(void *arg)
                 lv_label_set_text(ui_SquarelineDemoCall_Small_label_Elena, msg->name);
             }
             if (ui_SquarelineDemoCall_Small_label_Incoming) {
-                lv_label_set_text(ui_SquarelineDemoCall_Small_label_Incoming, "访客来电");
+                lv_label_set_text(ui_SquarelineDemoCall_Small_label_Incoming, "接听 / 挂断");
             }
             ui_set_video_display_active(false);
             break;
@@ -169,7 +165,7 @@ static void intercom_ui_dispatch(void *arg)
                 lv_label_set_text(ui_SquarelineDemoCall_Small_label_Elena, msg->name);
             }
             if (ui_SquarelineDemoCall_Small_label_Incoming) {
-                lv_label_set_text(ui_SquarelineDemoCall_Small_label_Incoming, "呼叫中...");
+                lv_label_set_text(ui_SquarelineDemoCall_Small_label_Incoming, "接听中...");
             }
             break;
         case UI_EVENT_IN_CALL:

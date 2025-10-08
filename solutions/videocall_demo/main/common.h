@@ -99,6 +99,35 @@ int audio_set_volume(float volume);
 int audio_volume_cycle(void);
 
 /**
+ * @brief  Increase record gain
+ */
+int audio_record_gain_up(void);
+
+/**
+ * @brief  Decrease record gain
+ */
+int audio_record_gain_down(void);
+
+/**
+ * @brief  Set record gain to specific level
+ *
+ * @param[in]  gain  Gain level (0.0 - 100.0)
+ */
+int audio_set_record_gain(float gain);
+
+/**
+ * @brief  Set noise gate threshold
+ *
+ * @param[in]  threshold  Threshold (0=disabled, 200-800 recommended)
+ */
+int audio_set_noise_gate(int threshold);
+
+/**
+ * @brief  Get noise gate status
+ */
+int audio_get_noise_gate(void);
+
+/**
  * @brief Initialize and query bell sound control state
  */
 void sound_control_init(void);
@@ -124,6 +153,28 @@ bool video_call_is_initiator(void);
 
 void app_backlight_user_activity(void);
 void app_backlight_pause_dim(bool pause);
+
+/**
+ * @brief  Test microphone by recording audio for specified duration
+ *
+ * @param[in]  duration_sec  Recording duration in seconds (1-10)
+ *
+ * @return
+ *      - 0       On success
+ *      - Others  Fail to test
+ */
+int test_microphone(int duration_sec);
+
+/**
+ * @brief  Record and playback audio (loopback test)
+ *
+ * @param[in]  duration_sec  Recording duration in seconds (1-10)
+ *
+ * @return
+ *      - 0       On success
+ *      - Others  Fail to test
+ */
+int record_and_playback(int duration_sec);
 
 #ifdef __cplusplus
 }

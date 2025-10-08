@@ -259,11 +259,15 @@ static void key_monitor_thread(void *arg)
     while (monitor_key) {
         media_lib_thread_sleep(50);
         // Check connecting timeout
-        if (video_call_state == VIDEO_CALL_STATE_CONNECTING && video_call_state == VIDEO_CALL_STATE_RINGING) {
+        if (video_call_state == VIDEO_CALL_STATE_CONNECTING || video_call_state == VIDEO_CALL_STATE_RINGING) {
             ring_timeout += 50;
             if (ring_timeout > VIDEO_CALL_TIMEOUT) {
+                ESP_LOGI(TAG, "Call timeout after %lu ms, hanging up", (unsigned long)ring_timeout);
                 video_call_change_state(VIDEO_CALL_STATE_NONE);
             }
+        } else {
+            // Reset timeout counter if not in ringing/connecting state
+            ring_timeout = 0;
         }
         // Multifunction button:
         //     1. Send ring if state is not connecting
@@ -321,7 +325,10 @@ int start_webrtc(char *url)
     esp_webrtc_cfg_t cfg = {
         .peer_cfg = {
             .audio_info = {
-                .codec = ESP_PEER_AUDIO_CODEC_G711A,
+                // 使用 OPUS 编码，提升语音质量并降低底噪感知
+                .codec = ESP_PEER_AUDIO_CODEC_OPUS,
+                .sample_rate = 16000,
+                .channel = 1,
             },
             .video_info = {
                 .codec = ESP_PEER_VIDEO_CODEC_MJPEG,

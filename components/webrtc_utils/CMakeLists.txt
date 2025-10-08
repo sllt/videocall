@@ -5,6 +5,6 @@ set(COMPONENT_ADD_INCLUDEDIRS .)
 
 list (APPEND COMPONENT_SRCDIRS .)
 
-list(APPEND COMPONENT_REQUIRES esp-tls mbedtls esp_netif esp_ringbuf)
+list(APPEND COMPONENT_REQUIRES esp-tls mbedtls esp_netif esp_ringbuf esp_http_client)
 
 register_component()
