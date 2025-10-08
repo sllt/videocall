@@ -325,9 +325,8 @@ int start_webrtc(char *url)
     esp_webrtc_cfg_t cfg = {
         .peer_cfg = {
             .audio_info = {
-                // 使用 OPUS 编码，提升语音质量并降低底噪感知
-                .codec = ESP_PEER_AUDIO_CODEC_OPUS,
-                .sample_rate = 16000,
+                .codec = ESP_PEER_AUDIO_CODEC_G711A,
+                .sample_rate = 8000,
                 .channel = 1,
             },
             .video_info = {

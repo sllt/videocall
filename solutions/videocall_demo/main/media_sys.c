@@ -156,36 +156,11 @@ static int build_capture_system(void)
     capture_sys.vid_src = NULL;
     ESP_LOGI(TAG, "Video capture disabled, audio only mode");
 
-    // 优先尝试带AEC（回声消除）的音频源，失败则回退到普通音频源
-    esp_codec_dev_handle_t record_handle = get_record_handle();
-    if (!record_handle) {
-        ESP_LOGE(TAG, "Record handle is NULL");
-        return -1;
-    }
-
-#if CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S3
-    do {
-        esp_capture_audio_aec_src_cfg_t aec_cfg = { 0 };
-        // 单麦克风布局；如后续接入回参考通道可设置为 "MR" 等
-        aec_cfg.mic_layout = "M";
-        aec_cfg.record_handle = record_handle;
-        aec_cfg.channel = 1;         // 单通道
-        aec_cfg.channel_mask = 0x1;  // 选择第0声道
-        capture_sys.aud_src = (esp_capture_audio_src_if_t *)esp_capture_new_audio_aec_src(&aec_cfg);
-        if (capture_sys.aud_src) {
-            ESP_LOGI(TAG, "Using AEC audio source");
-            break;
-        }
-        ESP_LOGW(TAG, "AEC audio source unavailable, falling back to raw device source");
-    } while (0);
-#endif
-
-    if (capture_sys.aud_src == NULL) {
-        esp_capture_audio_dev_src_cfg_t codec_cfg = {
-            .record_handle = record_handle,
-        };
-        capture_sys.aud_src = esp_capture_new_audio_dev_src(&codec_cfg);
-    }
+    // 使用普通音频源（不使用AEC，避免采样率问题）
+    esp_capture_audio_dev_src_cfg_t codec_cfg = {
+        .record_handle = get_record_handle(),
+    };
+    capture_sys.aud_src = esp_capture_new_audio_dev_src(&codec_cfg);
     RET_ON_NULL(capture_sys.aud_src, -1);
 
     // Create capture system (audio only)
@@ -443,7 +418,7 @@ int stop_music(void)
 
 // 音量控制相关函数
 static float current_playback_volume = 70.0f;  // 默认播放音量70%
-static float current_record_gain = 20.0f;     // 默认录音增益20%（降低以避免削波）
+static float current_record_gain = 30.0f;     // 默认录音增益20%（降低以避免削波）
 
 // 噪声门限参数
 static int noise_gate_threshold = 0;  // 0表示禁用，>0表示启用（建议200-800）
@@ -1033,6 +1008,9 @@ int record_and_playback(int duration_sec)
     }
 
     ESP_LOGI(TAG, "Playing back...");
+
+    // 重置播放器以清除之前的音频流配置
+    av_render_reset(player_sys.player);
 
     // 播放录音
     av_render_audio_info_t render_aud_info = {

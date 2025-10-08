@@ -321,16 +321,23 @@ static esp_err_t ensure_credentials(void)
     if (s_has_credentials) {
         return ESP_OK;
     }
-    if (credentials_load_from_nvs(&s_credentials)) {
-        s_has_credentials = true;
-        ESP_LOGI(TAG, "Loaded IoT credentials from NVS");
-        return ESP_OK;
-    }
+    // 总是调用bootstrap获取最新配置，避免服务器配置变更后本地缓存失效
+    ESP_LOGI(TAG, "Requesting latest IoT credentials from bootstrap");
     esp_err_t err = bootstrap_request(&s_credentials);
     if (err == ESP_OK) {
         credentials_save_to_nvs(&s_credentials);
         s_has_credentials = true;
+        return ESP_OK;
     }
+
+    // Bootstrap失败时尝试使用NVS缓存作为降级方案
+    ESP_LOGW(TAG, "Bootstrap failed, trying cached credentials");
+    if (credentials_load_from_nvs(&s_credentials)) {
+        s_has_credentials = true;
+        ESP_LOGI(TAG, "Using cached IoT credentials from NVS (may be outdated)");
+        return ESP_OK;
+    }
+
     return err;
 }
 
