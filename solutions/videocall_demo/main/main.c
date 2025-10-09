@@ -1095,6 +1095,11 @@ static void thread_scheduler(const char *thread_name, media_lib_thread_cfg_t *sc
         schedule_cfg->priority = 10;
         schedule_cfg->core_id = 1;
     }
+    else if (strcmp(thread_name, "Adec") == 0 || strcmp(thread_name, "adec") == 0 || strcmp(thread_name, "adec_0") == 0) {
+        schedule_cfg->stack_size = 40 * 1024;
+        schedule_cfg->priority = 10;
+        schedule_cfg->core_id = 0;
+    }
 #endif
     else if (strcmp(thread_name, "AUD_SRC") == 0) {
         schedule_cfg->priority = 15;

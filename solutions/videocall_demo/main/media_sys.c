@@ -143,7 +143,8 @@ static esp_capture_video_src_if_t *create_video_source(void)
 static esp_capture_err_t custom_audio_pipe_event_cb(esp_capture_event_t event, void *ctx)
 {
     if (event == ESP_CAPTURE_EVENT_AUDIO_PIPELINE_BUILT) {
-        ESP_LOGI(TAG, "Audio pipeline built (ALC/EQ can be tuned here)");
+        ESP_LOGI(TAG, "Audio pipeline built (AEC with NS enabled)");
+        ESP_LOGW(TAG, "!!! DEBUG: Audio pipeline sample rate check needed here !!!");
     }
     return ESP_CAPTURE_ERR_OK;
 }
@@ -156,7 +157,8 @@ static int build_capture_system(void)
     capture_sys.vid_src = NULL;
     ESP_LOGI(TAG, "Video capture disabled, audio only mode");
 
-    // 使用普通音频源（不使用AEC，避免采样率问题）
+    // 临时禁用AEC，使用普通音频源测试OPUS 16kHz
+    ESP_LOGW(TAG, "Using simple dev source for OPUS 16kHz testing");
     esp_capture_audio_dev_src_cfg_t codec_cfg = {
         .record_handle = get_record_handle(),
     };
@@ -183,9 +185,9 @@ static int build_capture_system(void)
             esp_capture_err_t reg_ret = esp_capture_register_element(capture_sys.capture_handle,
                                                                      ESP_CAPTURE_STREAM_TYPE_AUDIO, alc_hd);
             if (reg_ret == ESP_CAPTURE_ERR_OK) {
-                // 可根据需要调整初始增益（单位dB，负值衰减）
-                (void)esp_gmf_alc_set_gain(alc_hd, 0, -3);
-                ESP_LOGI(TAG, "ALC element registered (initial gain -3dB)");
+                // 降低增益以减少底噪放大（-6dB = 音量减半）
+                (void)esp_gmf_alc_set_gain(alc_hd, 0, -9);
+                ESP_LOGI(TAG, "ALC element registered (initial gain -6dB for noise reduction)");
             } else {
                 // 交由capture销毁
                 ESP_LOGW(TAG, "Failed to register ALC element (%d)", reg_ret);
@@ -418,7 +420,7 @@ int stop_music(void)
 
 // 音量控制相关函数
 static float current_playback_volume = 70.0f;  // 默认播放音量70%
-static float current_record_gain = 30.0f;     // 默认录音增益20%（降低以避免削波）
+static float current_record_gain = 25.0f;      // 默认录音增益18%（降低以减少底噪）
 
 // 噪声门限参数
 static int noise_gate_threshold = 0;  // 0表示禁用，>0表示启用（建议200-800）

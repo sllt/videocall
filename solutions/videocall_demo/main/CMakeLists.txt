@@ -61,6 +61,9 @@ idf_component_register(
     INCLUDE_DIRS "." "intercom_ui" "intercom_ui/ui" "intercom_ui/ui/components"
 )
 
+# Enable OPUS codec support (requires larger stack for encoder/decoder)
+target_compile_definitions(${COMPONENT_LIB} PRIVATE WEBRTC_SUPPORT_OPUS)
+
 # Mirror lvgl_demo_v8: ensure LVGL includes resolve via <lvgl.h>
 idf_component_get_property(LVGL_LIB lvgl__lvgl COMPONENT_LIB)
 if(LVGL_LIB)
