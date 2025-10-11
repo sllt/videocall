@@ -100,7 +100,7 @@ extern const uint8_t ring_music_end[] asm("_binary_ring_aac_end");
 static int play_tone(video_call_tone_type_t type)
 {
     video_call_tone_data_t tone_data[] = {
-        { ring_music_start, ring_music_end, 4000 },
+        { ring_music_start, ring_music_end, 30000 },  // 30秒循环播放，与 VIDEO_CALL_TIMEOUT 一致
     };
     if (type >= sizeof(tone_data) / sizeof(tone_data[0])) {
         return 0;
@@ -116,10 +116,41 @@ int play_tone_int(int t)
 static void video_call_change_state(video_call_state_t state)
 {
     video_call_state_t previous_state = video_call_state;
+
+    // 详细日志：记录每次状态转换
+    const char *prev_state_str =
+        (previous_state == VIDEO_CALL_STATE_NONE) ? "NONE" :
+        (previous_state == VIDEO_CALL_STATE_RINGING) ? "RINGING" :
+        (previous_state == VIDEO_CALL_STATE_CONNECTING) ? "CONNECTING" :
+        (previous_state == VIDEO_CALL_STATE_CONNECTED) ? "CONNECTED" : "UNKNOWN";
+    const char *new_state_str =
+        (state == VIDEO_CALL_STATE_NONE) ? "NONE" :
+        (state == VIDEO_CALL_STATE_RINGING) ? "RINGING" :
+        (state == VIDEO_CALL_STATE_CONNECTING) ? "CONNECTING" :
+        (state == VIDEO_CALL_STATE_CONNECTED) ? "CONNECTED" : "UNKNOWN";
+
+    ESP_LOGW(TAG, "State transition: %s -> %s", prev_state_str, new_state_str);
+
     video_call_state = state;
-    if (state == VIDEO_CALL_STATE_CONNECTING || state == VIDEO_CALL_STATE_NONE) {
+
+    // 停止响铃的情况：
+    // 1. 接听成功（CONNECTED）
+    // 2. 通话结束（NONE）
+    // 3. 已经在 CONNECTING 状态，再次进入 CONNECTING（表示接听呼叫，需要停止响铃准备WebRTC连接）
+    if (state == VIDEO_CALL_STATE_CONNECTED ||
+        state == VIDEO_CALL_STATE_NONE ||
+        (state == VIDEO_CALL_STATE_CONNECTING && previous_state == VIDEO_CALL_STATE_CONNECTING)) {
         stop_music();
     }
+
+    // 开始响铃：进入 RINGING 或 CONNECTING 状态时（从非响铃状态）
+    if ((state == VIDEO_CALL_STATE_RINGING || state == VIDEO_CALL_STATE_CONNECTING) &&
+        previous_state != VIDEO_CALL_STATE_RINGING && previous_state != VIDEO_CALL_STATE_CONNECTING) {
+        RUN_ASYNC(ring, {
+            play_tone(VIDEO_CALL_TONE_RING);
+        });
+    }
+
     // Clear initiator status
     if (state == VIDEO_CALL_STATE_NONE) {
         video_call_initiator = false;
@@ -150,9 +181,7 @@ static int video_call_on_cmd(esp_webrtc_custom_data_via_t via, uint8_t *data, in
         // When receive peer ring command
         if (video_call_state < VIDEO_CALL_STATE_CONNECTING) {
             video_call_change_state(VIDEO_CALL_STATE_CONNECTING);
-            RUN_ASYNC(ring, {
-                play_tone(VIDEO_CALL_TONE_RING);
-            });
+            // 响铃由 video_call_change_state 自动处理
         }
         return 0;
     }

@@ -9,20 +9,38 @@
 
 static const char *TAG = "UI_CALL";
 
+// 声明背景图片
+LV_IMG_DECLARE(background);
+
 // 回调由 intercom_ui 提供
 extern void intercom_ui_handle_answer(void);
 extern void intercom_ui_handle_hangup(void);
 extern void intercom_ui_handle_open_door(void);
+extern void intercom_ui_show_idle(void);
 
 // WebRTC 视频显示相关
 static lv_obj_t *video_layer = NULL;
 static lv_obj_t *video_status_label = NULL;
 static bool video_display_active = false;
 
+// 左右背景图
+static lv_obj_t *background_left = NULL;
+static lv_obj_t *background_right = NULL;
+
 // 通话倒计时相关
 static lv_obj_t *call_timer_label = NULL;
 static lv_timer_t *call_timer = NULL;
 static int call_remaining_seconds = 0;
+
+/**
+ * @brief 恢复定时器回调：强制返回首页
+ */
+static void force_return_home_callback(lv_timer_t *timer)
+{
+    ESP_LOGW(TAG, "Recovery timer: forcing return to home screen");
+    intercom_ui_show_idle();
+    lv_timer_del(timer);
+}
 
 /**
  * @brief 倒计时定时器回调
@@ -41,8 +59,12 @@ static void call_timer_callback(lv_timer_t *timer)
         }
 
         if (call_remaining_seconds == 0) {
-            ESP_LOGI(TAG, "Call timer expired, hanging up");
+            ESP_LOGW(TAG, "Call timer expired (60s), forcing hangup");
             intercom_ui_handle_hangup();
+
+            // 额外保护：500ms后再次检查并强制返回首页
+            lv_timer_t *recovery_timer = lv_timer_create(force_return_home_callback, 500, NULL);
+            lv_timer_set_repeat_count(recovery_timer, 1);
         }
     }
 }
@@ -56,6 +78,24 @@ static void create_video_layer(lv_obj_t *parent)
         return;
     }
 
+    // 创建左侧背景图（212×600）
+    background_left = lv_img_create(parent);
+    if (background_left) {
+        lv_img_set_src(background_left, &background);
+        lv_obj_set_pos(background_left, 0, 0);  // 左侧顶部对齐
+        lv_obj_move_background(background_left);  // 移到背景层，被视频遮住
+        ESP_LOGI(TAG, "Left background created at x=0");
+    }
+
+    // 创建右侧背景图（212×600）
+    background_right = lv_img_create(parent);
+    if (background_right) {
+        lv_img_set_src(background_right, &background);
+        lv_obj_set_pos(background_right, 1024 - 212, 0);  // 右侧顶部对齐 (x=812)
+        lv_obj_move_background(background_right);  // 移到背景层，被视频遮住
+        ESP_LOGI(TAG, "Right background created at x=812");
+    }
+
     video_layer = lv_obj_create(parent);
     if (video_layer == NULL) {
         ESP_LOGE(TAG, "Failed to create video layer");
@@ -66,14 +106,16 @@ static void create_video_layer(lv_obj_t *parent)
     lv_obj_set_size(video_layer, lv_obj_get_width(parent), lv_obj_get_height(parent));
     lv_obj_set_align(video_layer, LV_ALIGN_CENTER);
     lv_obj_set_style_bg_opa(video_layer, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_move_background(video_layer);
+    // 不移动 video_layer 到背景，让它保持在前景，覆盖背景图
+    // lv_obj_move_background(video_layer);  // 注释掉这行
 
     video_status_label = lv_label_create(video_layer);
     if (video_status_label) {
         lv_label_set_text(video_status_label, "等待视频连接...");
-        lv_obj_set_style_text_color(video_status_label, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_text_color(video_status_label, lv_color_hex(0x404040), LV_PART_MAIN | LV_STATE_DEFAULT);  // 深灰色（水墨风格）
         lv_obj_set_style_text_font(video_status_label, &esp_brookesia_font_chinese_20, LV_PART_MAIN | LV_STATE_DEFAULT);
         lv_obj_center(video_status_label);
+        lv_obj_add_flag(video_status_label, LV_OBJ_FLAG_HIDDEN);  // 初始隐藏，避免遮挡其他内容
     }
 
     video_display_active = false;
@@ -94,8 +136,10 @@ void ui_set_video_display_active(bool active)
         lv_obj_add_flag(video_status_label, LV_OBJ_FLAG_HIDDEN);
         ESP_LOGI(TAG, "Video display activated");
     } else {
-        lv_label_set_text(video_status_label, "视频已断开");
-        lv_obj_clear_flag(video_status_label, LV_OBJ_FLAG_HIDDEN);
+        // 视频断开时保持隐藏，不显示提示文字（避免遮挡其他内容）
+        // lv_label_set_text(video_status_label, "视频已断开");
+        // lv_obj_clear_flag(video_status_label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(video_status_label, LV_OBJ_FLAG_HIDDEN);
         ESP_LOGI(TAG, "Video display deactivated");
 
         // 停止倒计时
@@ -149,7 +193,14 @@ void ui_SquarelineDemoCall_screen_init(void)
     ui_SquarelineDemoCall = lv_obj_create(NULL);
     lv_obj_remove_style_all(ui_SquarelineDemoCall);
     lv_obj_clear_flag(ui_SquarelineDemoCall, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_opa(ui_SquarelineDemoCall, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    // 创建水墨风格渐变背景
+    lv_obj_set_style_bg_opa(ui_SquarelineDemoCall, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_color(ui_SquarelineDemoCall, lv_color_hex(0xE8E8E8), LV_PART_MAIN | LV_STATE_DEFAULT);  // 浅灰色
+    lv_obj_set_style_bg_grad_color(ui_SquarelineDemoCall, lv_color_hex(0xF5F5F5), LV_PART_MAIN | LV_STATE_DEFAULT);  // 近白色
+    lv_obj_set_style_bg_grad_dir(ui_SquarelineDemoCall, LV_GRAD_DIR_VER, LV_PART_MAIN | LV_STATE_DEFAULT);  // 垂直渐变
+    lv_obj_set_style_bg_main_stop(ui_SquarelineDemoCall, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_grad_stop(ui_SquarelineDemoCall, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
 
     ui_SquarelineDemoCall_Small_label_Elena = ui_Label_Small_Label_create(ui_SquarelineDemoCall);
     lv_obj_set_x(ui_SquarelineDemoCall_Small_label_Elena, 0);
@@ -168,8 +219,8 @@ void ui_SquarelineDemoCall_screen_init(void)
     lv_obj_set_y(ui_SquarelineDemoCall_Small_label_Incoming, 25);
     lv_obj_set_align(ui_SquarelineDemoCall_Small_label_Incoming, LV_ALIGN_CENTER);
     lv_label_set_text(ui_SquarelineDemoCall_Small_label_Incoming, "呼叫来访");
-    lv_obj_set_style_text_color(ui_SquarelineDemoCall_Small_label_Incoming, lv_color_hex(0x9C9CD9),
-                                LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_color(ui_SquarelineDemoCall_Small_label_Incoming, lv_color_hex(0x606060),
+                                LV_PART_MAIN | LV_STATE_DEFAULT);  // 中灰色（水墨风格）
     lv_obj_set_style_text_font(ui_SquarelineDemoCall_Small_label_Incoming, &esp_brookesia_font_chinese_16,
                                LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_opa(ui_SquarelineDemoCall_Small_label_Incoming, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -287,8 +338,8 @@ void ui_SquarelineDemoCall_screen_init(void)
 
     // 创建倒计时标签 (右上角，避开网络信号图标)
     call_timer_label = lv_label_create(ui_SquarelineDemoCall);
-    lv_label_set_text(call_timer_label, "16");
-    lv_obj_set_style_text_color(call_timer_label, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);  // 白色
+    lv_label_set_text(call_timer_label, "60");
+    lv_obj_set_style_text_color(call_timer_label, lv_color_hex(0x404040), LV_PART_MAIN | LV_STATE_DEFAULT);  // 深灰色（水墨风格）
     lv_obj_set_style_text_font(call_timer_label, &ui_demo_font_Number, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_align(call_timer_label, LV_ALIGN_TOP_LEFT, 80, 5);  // 左上角往右移
     lv_obj_add_flag(call_timer_label, LV_OBJ_FLAG_HIDDEN);  // 初始隐藏
@@ -387,7 +438,7 @@ void ui_call_show_in_call_layout(void)
     // }
 
     // 启动倒计时
-    call_remaining_seconds = 16;
+    call_remaining_seconds = 60;
     if (call_timer_label) {
         char buf[16];
         snprintf(buf, sizeof(buf), "%d", call_remaining_seconds);

@@ -552,6 +552,10 @@ static void ensure_status_widgets(void)
 
     if (!s_net_container) {
         s_net_container = lv_obj_create(layer);
+        if (!s_net_container) {
+            ESP_LOGE(TAG, "Failed to create network status container");
+            return;
+        }
         lv_obj_remove_style_all(s_net_container);
         lv_obj_set_style_bg_opa(s_net_container, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(s_net_container, 0, 0);
@@ -564,7 +568,15 @@ static void ensure_status_widgets(void)
     }
 
     if (!s_net_icon) {
+        if (!s_net_container) {
+            ESP_LOGE(TAG, "Cannot create network icon: container is NULL");
+            return;
+        }
         s_net_icon = lv_img_create(s_net_container);
+        if (!s_net_icon) {
+            ESP_LOGE(TAG, "Failed to create network status icon");
+            return;
+        }
         lv_img_set_src(s_net_icon, s_wifi_icons[0]);
 #if LV_IMG_TRANSFORM_SUPPORT
         lv_img_set_zoom(s_net_icon, 192);

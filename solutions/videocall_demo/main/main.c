@@ -66,12 +66,14 @@ static bool s_sound_enabled = true;
 static bool s_sound_loaded = false;
 static uint32_t s_diag_press_count = 0;
 static int64_t s_diag_last_press_time = 0;
+static int64_t s_call_answered_time = 0;  // 记录接通时间，用于防误触保护
 
 /* Idle timeout (ms) before the LCD backlight re-enters sleep */
 #define BACKLIGHT_IDLE_TIMEOUT_MS 15000
 
 #define DIAG_TRIGGER_COUNT 5
 #define DIAG_TRIGGER_TIMEOUT_MS 2000
+#define HANGUP_PROTECTION_MS 3000  // 接通后3秒内禁止挂断
 
 static TimerHandle_t s_backlight_timer = NULL;
 static uint8_t s_user_brightness = 100;
@@ -1250,6 +1252,8 @@ static void open_door_task(void *arg)
 static void answer_call_task(void *arg)
 {
     (void)arg;
+    s_call_answered_time = esp_timer_get_time();  // 记录接通时间
+    ESP_LOGI(TAG, "Call answered, 3-second hangup protection enabled");
     intercom_ui_handle_answer();
     vTaskDelete(NULL);
 }
@@ -1258,6 +1262,21 @@ static void answer_call_task(void *arg)
 static void hangup_call_task(void *arg)
 {
     (void)arg;
+
+    // 检查是否在接通后的保护期内
+    if (s_call_answered_time > 0) {
+        int64_t now = esp_timer_get_time();
+        int64_t elapsed_ms = (now - s_call_answered_time) / 1000;
+        if (elapsed_ms < HANGUP_PROTECTION_MS) {
+            ESP_LOGW(TAG, "Hangup blocked: protection period (%" PRId64 "ms < %dms)",
+                     elapsed_ms, HANGUP_PROTECTION_MS);
+            beeper_pulse(50);  // 短促提示音表示操作被拒绝
+            vTaskDelete(NULL);
+            return;
+        }
+    }
+
+    s_call_answered_time = 0;  // 清除接通时间
     intercom_ui_handle_hangup();
     vTaskDelete(NULL);
 }
@@ -1299,7 +1318,14 @@ static void touch_keys_on_event(uint8_t code)
     video_call_state_t call_state = video_call_get_state();
     switch (code) {
         case 0x00:
-            ESP_LOGI(TAG, "Message view key pressed (reserved)");
+            // 强制返回首页（用于卡住时的紧急恢复）
+            ESP_LOGW(TAG, "Force return to home screen requested (message key)");
+            if (call_state != VIDEO_CALL_STATE_NONE) {
+                ESP_LOGW(TAG, "Forcing call state to NONE from state %d", call_state);
+                intercom_ui_handle_hangup();  // 先尝试正常挂断
+                vTaskDelay(pdMS_TO_TICKS(100));  // 等待挂断处理
+            }
+            intercom_ui_show_idle();  // 强制显示首页
             s_diag_press_count = 0;
             break;
         case 0x01:
@@ -1316,14 +1342,24 @@ static void touch_keys_on_event(uint8_t code)
             handle_snapshot_secret();
             break;
         case 0x03:
-            if (call_state == VIDEO_CALL_STATE_CONNECTED) {
-                intercom_ui_handle_open_door();
+            // 开门键逻辑：
+            // - 如果是响铃或连接中（未接听），先挂断再开门
+            // - 如果是通话中（已接通），直接开门（声音由 play_open_door_success_sound 自动跳过）
+            if (call_state >= VIDEO_CALL_STATE_RINGING && call_state < VIDEO_CALL_STATE_CONNECTED) {
+                ESP_LOGI(TAG, "Door button pressed during incoming call, hanging up first");
+                intercom_ui_handle_hangup();
             }
+
             // 创建异步任务处理网络请求，避免阻塞蜂鸣器
             xTaskCreate(open_door_task, "open_door", 4096, NULL, 5, NULL);
             s_diag_press_count = 0;
             break;
         case 0x04:
+            // 如果通话已结束，清除防误触保护时间戳
+            if (call_state < VIDEO_CALL_STATE_RINGING) {
+                s_call_answered_time = 0;
+            }
+
             if (call_state == VIDEO_CALL_STATE_CONNECTED) {
                 // 创建异步任务处理挂断，避免阻塞蜂鸣器
                 xTaskCreate(hangup_call_task, "hangup_call", 4096, NULL, 5, NULL);

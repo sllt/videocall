@@ -31,6 +31,7 @@
 #include "esp_capture_sink.h"
 #include "esp_capture_advance.h"
 #include "esp_gmf_alc.h"
+#include "esp_gmf_ns.h"
 #include "esp_codec_dev.h"
 
 #define TAG "MEDIA_SYS"
@@ -177,6 +178,24 @@ static int build_capture_system(void)
         return -1;
     }
 
+    // 注册NS Pro降噪到音频处理池（Aggressive模式）
+    // 先降噪，再调整音量，避免放大噪声
+    do {
+        esp_gmf_element_handle_t ns_hd = NULL;
+        esp_ae_ns_cfg_t ns_cfg = DEFAULT_ESP_GMF_NS_CONFIG();
+        if (esp_gmf_ns_init(&ns_cfg, &ns_hd) == ESP_GMF_ERR_OK && ns_hd) {
+            esp_capture_err_t reg_ret = esp_capture_register_element(capture_sys.capture_handle,
+                                                                     ESP_CAPTURE_STREAM_TYPE_AUDIO, ns_hd);
+            if (reg_ret == ESP_CAPTURE_ERR_OK) {
+                ESP_LOGI(TAG, "NS Pro element registered (Aggressive mode for noise suppression)");
+            } else {
+                ESP_LOGW(TAG, "Failed to register NS Pro element (%d)", reg_ret);
+            }
+        } else {
+            ESP_LOGW(TAG, "Failed to init NS Pro element");
+        }
+    } while (0);
+
     // 注册ALC自动电平控制到音频处理池，降低环境底噪对远端感知
     do {
         esp_gmf_element_handle_t alc_hd = NULL;
@@ -186,7 +205,7 @@ static int build_capture_system(void)
                                                                      ESP_CAPTURE_STREAM_TYPE_AUDIO, alc_hd);
             if (reg_ret == ESP_CAPTURE_ERR_OK) {
                 // 降低增益以减少底噪放大（-6dB = 音量减半）
-                (void)esp_gmf_alc_set_gain(alc_hd, 0, -9);
+                (void)esp_gmf_alc_set_gain(alc_hd, 0, -6);
                 ESP_LOGI(TAG, "ALC element registered (initial gain -6dB for noise reduction)");
             } else {
                 // 交由capture销毁
@@ -420,7 +439,7 @@ int stop_music(void)
 
 // 音量控制相关函数
 static float current_playback_volume = 70.0f;  // 默认播放音量70%
-static float current_record_gain = 25.0f;      // 默认录音增益18%（降低以减少底噪）
+static float current_record_gain = 35.0f;      // 默认录音增益18%（降低以减少底噪）
 
 // 噪声门限参数
 static int noise_gate_threshold = 0;  // 0表示禁用，>0表示启用（建议200-800）
