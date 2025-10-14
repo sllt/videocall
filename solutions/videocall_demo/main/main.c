@@ -1324,8 +1324,11 @@ static void touch_keys_on_event(uint8_t code)
                 ESP_LOGW(TAG, "Forcing call state to NONE from state %d", call_state);
                 intercom_ui_handle_hangup();  // 先尝试正常挂断
                 vTaskDelay(pdMS_TO_TICKS(100));  // 等待挂断处理
+                intercom_ui_show_idle();  // 挂断后才显示首页
+            } else {
+                // 已经在空闲状态，避免重复触发UI清理
+                ESP_LOGD(TAG, "Already in idle state, skipping redundant UI update");
             }
-            intercom_ui_show_idle();  // 强制显示首页
             s_diag_press_count = 0;
             break;
         case 0x01:

@@ -53,10 +53,18 @@
 #define PC_RESUME_BIT    (1 << 2)
 #define PC_SEND_QUIT_BIT (1 << 3)
 
-#define SET_WAIT_BITS(bit) media_lib_event_group_set_bits(rtc->wait_event, bit)
-#define WAIT_FOR_BITS(bit)                                                          \
-    media_lib_event_group_wait_bits(rtc->wait_event, bit, MEDIA_LIB_MAX_LOCK_TIME); \
-    media_lib_event_group_clr_bits(rtc->wait_event, bit)
+#define SET_WAIT_BITS(bit) do { \
+    if (rtc && rtc->wait_event) { \
+        media_lib_event_group_set_bits(rtc->wait_event, bit); \
+    } \
+} while(0)
+
+#define WAIT_FOR_BITS(bit) do { \
+    if (rtc && rtc->wait_event) { \
+        media_lib_event_group_wait_bits(rtc->wait_event, bit, MEDIA_LIB_MAX_LOCK_TIME); \
+        media_lib_event_group_clr_bits(rtc->wait_event, bit); \
+    } \
+} while(0)
 
 typedef struct {
     esp_webrtc_cfg_t             rtc_cfg;
@@ -199,6 +207,12 @@ static int start_stream(webrtc_t *rtc)
 
 static int stop_stream(webrtc_t *rtc)
 {
+    // Prevent access to wait_event if it's being destroyed
+    if (!rtc || !rtc->wait_event) {
+        ESP_LOGW(TAG, "stop_stream called with NULL rtc or wait_event, skipping");
+        return 0;
+    }
+
     if (rtc->send_going) {
         rtc->send_going = false;
         WAIT_FOR_BITS(PC_SEND_QUIT_BIT);
@@ -660,10 +674,25 @@ static int pc_close(webrtc_t *rtc)
         }
         esp_peer_close(rtc->pc);
         rtc->pc = NULL;
+
+        // CRITICAL: Give time for any async cleanup operations triggered by esp_peer_close()
+        // to complete before destroying the event_group. Without this delay, internal
+        // state callbacks triggered during close may still be accessing wait_event,
+        // leading to a double-free crash.
+        ESP_LOGI(TAG, "Waiting for peer cleanup to complete...");
+        media_lib_thread_sleep(100);  // 100ms grace period
     }
+
+    // Thread-safe destruction of wait_event with double-free protection
     if (rtc->wait_event) {
-        media_lib_event_group_destroy(rtc->wait_event);
-        rtc->wait_event = NULL;
+        media_lib_event_grp_handle_t event_to_destroy = rtc->wait_event;
+        rtc->wait_event = NULL;  // Clear pointer FIRST to prevent concurrent destroy
+
+        // Extra verification before destroying
+        if (event_to_destroy) {
+            ESP_LOGI(TAG, "Destroying wait_event %p", event_to_destroy);
+            media_lib_event_group_destroy(event_to_destroy);
+        }
     }
     return ESP_PEER_ERR_NONE;
 }

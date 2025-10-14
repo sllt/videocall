@@ -117,6 +117,13 @@ static void video_call_change_state(video_call_state_t state)
 {
     video_call_state_t previous_state = video_call_state;
 
+    // ✅ 只防止NONE→NONE的重复转换，避免资源重复释放
+    // 其他重复转换（如CONNECTING→CONNECTING）是有意义的，需要保留
+    if (state == VIDEO_CALL_STATE_NONE && video_call_state == VIDEO_CALL_STATE_NONE) {
+        ESP_LOGD(TAG, "State already NONE, skipping redundant transition to prevent double-free");
+        return;
+    }
+
     // 详细日志：记录每次状态转换
     const char *prev_state_str =
         (previous_state == VIDEO_CALL_STATE_NONE) ? "NONE" :
@@ -174,6 +181,13 @@ static int video_call_on_cmd(esp_webrtc_custom_data_via_t via, uint8_t *data, in
     if (size == 0 || webrtc == NULL) {
         return 0;
     }
+
+    // ✅ 防止在关闭过程中处理命令
+    if (webrtc_closing) {
+        ESP_LOGD(TAG, "Ignoring command during WebRTC shutdown");
+        return 0;
+    }
+
     ESP_LOGI(TAG, "Receive command %.*s", size, (char *)data);
 
     const char *cmd = (const char *)data;
@@ -198,14 +212,25 @@ static int video_call_on_cmd(esp_webrtc_custom_data_via_t via, uint8_t *data, in
 
 static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
 {
+    // ✅ 防止在关闭过程中处理事件，避免竞态条件和资源重复释放
+    if (webrtc_closing) {
+        ESP_LOGD(TAG, "Ignoring event %d during WebRTC shutdown", event->type);
+        return 0;
+    }
+
     if (event->type == ESP_WEBRTC_EVENT_CONNECTED) {
+        ESP_LOGI(TAG, "CONNECTED event received, current state=%d", video_call_state);
         video_call_change_state(VIDEO_CALL_STATE_CONNECTED);
     } else if (event->type == ESP_WEBRTC_EVENT_CONNECT_FAILED) {
+        ESP_LOGW(TAG, "CONNECT_FAILED event received, current state=%d", video_call_state);
         video_call_change_state(VIDEO_CALL_STATE_NONE);
         stop_webrtc();
     } else if (event->type == ESP_WEBRTC_EVENT_DISCONNECTED) {
+        ESP_LOGW(TAG, "DISCONNECTED event received, current state=%d", video_call_state);
         if (video_call_state == VIDEO_CALL_STATE_CONNECTED) {
             video_call_change_state(VIDEO_CALL_STATE_NONE);
+        } else {
+            ESP_LOGW(TAG, "Already disconnected or not connected, skipping state change");
         }
         stop_webrtc();
     }
