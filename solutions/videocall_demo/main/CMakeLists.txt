@@ -59,7 +59,7 @@ set(SRCS
 
 idf_component_register(
     SRCS ${SRCS}
-    EMBED_TXTFILES "ring.aac" "pair_success.aac" "door.aac" "beep.aac"
+    EMBED_TXTFILES "ring.aac" "pair_success.aac" "door.aac" "beep.aac" "alarm.aac"
     INCLUDE_DIRS "." "intercom_ui" "intercom_ui/ui" "intercom_ui/ui/components"
 )
 

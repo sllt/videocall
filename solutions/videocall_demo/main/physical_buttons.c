@@ -20,6 +20,8 @@
 
 extern const uint8_t pair_success_start[] asm("_binary_pair_success_aac_start");
 extern const uint8_t pair_success_end[] asm("_binary_pair_success_aac_end");
+extern const uint8_t alarm_sound_start[] asm("_binary_alarm_aac_start");
+extern const uint8_t alarm_sound_end[] asm("_binary_alarm_aac_end");
 
 #define BUTTON_POLL_PERIOD_MS 20
 #define BUTTON_DEBOUNCE_COUNT 3
@@ -30,6 +32,9 @@ extern const uint8_t pair_success_end[] asm("_binary_pair_success_aac_end");
 #define PAIRING_HOLD_MIN_MS 2000
 #define PAIRING_HOLD_MAX_MS 8000
 #define PAIRING_SESSION_TIMEOUT_MS 10000
+#define RF_SIGNAL_MIN_DURATION_MS 500   // RF信号最短持续时间（避免误触发）
+#define RF_SIGNAL_MAX_DURATION_MS 3000  // RF信号最长持续时间（超过说明是持续干扰）
+#define PAIRING_VALID_WINDOW_MS 5000    // 配对有效窗口：进入配对模式后5秒内的信号才有效
 
 static const char *TAG = "PHYS_BUTTONS";
 
@@ -71,6 +76,9 @@ static bool s_pairing_active = false;
 static bool s_pairing_ignore_button = false;
 static TickType_t s_pairing_started_ticks = 0;
 static TickType_t s_pairing_deadline_ticks = 0;
+static bool s_rf_signal_received = false;  // 记录是否收到过RF信号
+static TickType_t s_rf_signal_press_tick = 0;  // 记录RF信号开始时间
+static TickType_t s_alarm_playing_until = 0;  // 记录告警音播放结束时间
 
 static TaskHandle_t s_button_task = NULL;
 static void trigger_factory_reset(void);
@@ -100,6 +108,31 @@ static void play_pair_success_sound(void)
     play_music(pair_success_start, size, 0);
 }
 
+static void play_alarm_sound(void)
+{
+    TickType_t now = xTaskGetTickCount();
+
+    // 检查是否还在播放中（15秒内）
+    if (s_alarm_playing_until != 0 && (int32_t)(now - s_alarm_playing_until) < 0) {
+        ESP_LOGI(TAG, "Alarm already playing, skip duplicate trigger");
+        return;
+    }
+
+    const int size = alarm_sound_end - alarm_sound_start;
+    if (size <= 0) {
+        ESP_LOGW(TAG, "Alarm sound asset invalid");
+        return;
+    }
+    if (!sound_control_is_enabled()) {
+        ESP_LOGI(TAG, "Sound disabled, skip alarm");
+        return;
+    }
+
+    ESP_LOGI(TAG, "Playing alarm sound (15s)");
+    play_music(alarm_sound_start, size, 15000);  // 循环播放15秒
+    s_alarm_playing_until = now + pdMS_TO_TICKS(15000);  // 记录播放结束时间
+}
+
 static void pairing_start(TickType_t now)
 {
     if (s_pairing_active) {
@@ -126,6 +159,8 @@ static void pairing_success(const char *source)
     s_pairing_ignore_button = false;
     s_pairing_started_ticks = 0;
     s_pairing_deadline_ticks = 0;
+    s_rf_signal_received = false;  // 清除RF信号标记
+    s_rf_signal_press_tick = 0;  // 清除RF按下时间
 }
 
 static void pairing_cancel(const char *reason)
@@ -140,6 +175,8 @@ static void pairing_cancel(const char *reason)
     s_pairing_ignore_button = false;
     s_pairing_started_ticks = 0;
     s_pairing_deadline_ticks = 0;
+    s_rf_signal_received = false;  // 清除RF信号标记
+    s_rf_signal_press_tick = 0;  // 清除RF按下时间
 }
 
 static void pairing_process(TickType_t now, bool button_pressed, TickType_t press_tick)
@@ -186,7 +223,14 @@ static void button_task(void *arg)
             bool stable_level = (stable_state >> i) & 0x1;
 
             if (current_level != stable_level) {
-                if (s_pairing_active) {
+                // RF告警通道（D0红外、D2燃气）和配对相关的信号需要快速响应
+                if (i == INDEX_RF_D0 || i == INDEX_RF_D2) {
+                    // 告警通道：始终立即触发，不等待debounce
+                    if (!current_level) {
+                        debounce_counters[i] = BUTTON_DEBOUNCE_COUNT;
+                    }
+                } else if (s_pairing_active) {
+                    // 配对模式：RF通道和配对按钮快速响应
                     if (i >= INDEX_RF_D0 && !current_level) {
                         debounce_counters[i] = BUTTON_DEBOUNCE_COUNT;
                     } else if (i == PAIRING_BUTTON_INDEX && !current_level && !s_pairing_ignore_button) {
@@ -201,6 +245,7 @@ static void button_task(void *arg)
                     stable_state = (stable_state & ~(1U << i)) | (current_level << i);
                     debounce_counters[i] = 0;
                     if (!current_level) {
+                        // GPIO变低 = 按下
                         press_ticks[i] = now;
                         long_triggered[i] = false;
                         app_backlight_user_activity();
@@ -211,30 +256,84 @@ static void button_task(void *arg)
                             }
                         }
 
-                        if (i == INDEX_RF_D2) {
-                            if (s_pairing_active) {
-                                pairing_success("RF315 D2");
-                            }
-                            iot_client_report_alarm(IOT_ALARM_SENSOR_GAS);
+                        // RF信号触发（D0/D1/D2/D3）
+                        if (i == INDEX_RF_D0) {
+                            // D0是红外报警器，无论是否在配对模式都只触发告警，不参与配对
+                            play_alarm_sound();
+                            iot_client_report_alarm(IOT_ALARM_SENSOR_INFRARED);
+                            ESP_LOGI(TAG, "RF315 D0 (infrared) alarm triggered");
                         } else if (i == INDEX_RF_D1) {
+                            // D1可以配对，也可以触发紧急告警
                             if (s_pairing_active) {
-                                pairing_success("RF315 D1");
+                                s_rf_signal_received = true;
+                                s_rf_signal_press_tick = now;
+                                ESP_LOGI(TAG, "RF315 D1 signal received (pairing), waiting for release...");
                             }
                             iot_client_report_alarm(IOT_ALARM_SENSOR_EMERGENCY);
-                        } else if (i == INDEX_RF_D0) {
+                        } else if (i == INDEX_RF_D2) {
+                            // D2可以配对，也可以触发燃气告警
+                            // 无论是否在配对模式，都要立即播放告警音
+                            play_alarm_sound();
                             if (s_pairing_active) {
-                                pairing_success("RF315 D0");
+                                s_rf_signal_received = true;
+                                s_rf_signal_press_tick = now;
+                                ESP_LOGI(TAG, "RF315 D2 signal received (pairing), waiting for release...");
                             }
-                            iot_client_report_alarm(IOT_ALARM_SENSOR_INFRARED);
+                            iot_client_report_alarm(IOT_ALARM_SENSOR_GAS);
                         } else if (i == INDEX_RF_D3) {
+                            // D3只用于配对，不触发告警
                             if (s_pairing_active) {
-                                pairing_success("RF315 D3");
+                                s_rf_signal_received = true;
+                                s_rf_signal_press_tick = now;
+                                ESP_LOGI(TAG, "RF315 D3 signal received (pairing), waiting for release...");
                             }
                         }
                     } else {
+                        // GPIO变高 = 松开（LED灭）
                         TickType_t pressed_at = press_ticks[i];
                         press_ticks[i] = 0;
                         long_triggered[i] = false;
+
+                        // 如果是RF通道（D1/D2/D3，不包括D0红外）在配对模式下松开，且之前收到过信号
+                        if (s_pairing_active && s_rf_signal_received && i > INDEX_RF_D0 && s_rf_signal_press_tick != 0) {
+                            // 计算RF信号持续时间
+                            uint32_t duration_ms = (uint32_t)((now - s_rf_signal_press_tick) * portTICK_PERIOD_MS);
+
+                            // 计算从进入配对模式到现在的时间
+                            uint32_t pairing_elapsed_ms = s_pairing_started_ticks ?
+                                (uint32_t)((now - s_pairing_started_ticks) * portTICK_PERIOD_MS) : 0;
+
+                            // 多重检查确保是真正的设备配对，不是红外干扰：
+                            // 1. 信号持续时间要在有效范围内（500ms-3000ms）
+                            // 2. 必须在进入配对模式后的5秒内完成
+                            if (duration_ms >= RF_SIGNAL_MIN_DURATION_MS &&
+                                duration_ms <= RF_SIGNAL_MAX_DURATION_MS &&
+                                pairing_elapsed_ms <= PAIRING_VALID_WINDOW_MS) {
+
+                                const char *source = NULL;
+                                if (i == INDEX_RF_D0) source = "RF315 D0";
+                                else if (i == INDEX_RF_D1) source = "RF315 D1";
+                                else if (i == INDEX_RF_D2) source = "RF315 D2";
+                                else if (i == INDEX_RF_D3) source = "RF315 D3";
+
+                                ESP_LOGI(TAG, "Valid pairing: signal=%" PRIu32 "ms, window=%" PRIu32 "ms",
+                                         duration_ms, pairing_elapsed_ms);
+                                pairing_success(source);
+                            } else {
+                                // 信号不符合配对条件，可能是干扰
+                                if (duration_ms < RF_SIGNAL_MIN_DURATION_MS) {
+                                    ESP_LOGW(TAG, "RF signal too short: %" PRIu32 "ms (ignored)", duration_ms);
+                                } else if (duration_ms > RF_SIGNAL_MAX_DURATION_MS) {
+                                    ESP_LOGW(TAG, "RF signal too long: %" PRIu32 "ms (likely interference)", duration_ms);
+                                } else if (pairing_elapsed_ms > PAIRING_VALID_WINDOW_MS) {
+                                    ESP_LOGW(TAG, "RF signal outside pairing window: %" PRIu32 "ms (too late)",
+                                             pairing_elapsed_ms);
+                                }
+                                // 清除标记但不播放提示音
+                                s_rf_signal_received = false;
+                                s_rf_signal_press_tick = 0;
+                            }
+                        }
 
                         if (i == PAIRING_BUTTON_INDEX) {
                             if (pressed_at != 0 && !s_pairing_active) {
