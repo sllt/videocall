@@ -1,10 +1,10 @@
 # Name,   Type, SubType, Offset,   Size,     Flags
-# OTA-capable layout with enlarged NVS (48 KB)
-nvs,      data, nvs,     0x9000,    48K,
-otadata,  data, ota,     0x15000,   8K,
-phy_init, data, phy,     0x17000,   4K,
-factory,  app,  factory, 0x20000,   4M,
-ota_0,    app,  ota_0,   0x420000,  4M,
-ota_1,    app,  ota_1,   0x820000,  4M,
-storage,  data, spiffs,  0xC20000,  1M,
-coredump, data, coredump,0xD20000,  1M,
+# Optimized OTA layout - removed unused factory partition
+# NVS enlarged to 256KB for extensive configuration storage
+nvs,      data, nvs,     0x9000,    256K,
+otadata,  data, ota,     0x49000,   8K,
+phy_init, data, phy,     0x4B000,   4K,
+ota_0,    app,  ota_0,   0x50000,   6M,
+ota_1,    app,  ota_1,   0x650000,  6M,
+storage,  data, spiffs,  0xC50000,  1536K,
+coredump, data, coredump,0xDD0000,  512K,
