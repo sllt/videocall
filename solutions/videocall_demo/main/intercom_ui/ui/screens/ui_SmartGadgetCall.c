@@ -59,7 +59,7 @@ static void call_timer_callback(lv_timer_t *timer)
         }
 
         if (call_remaining_seconds == 0) {
-            ESP_LOGW(TAG, "Call timer expired (60s), forcing hangup");
+            ESP_LOGW(TAG, "Call timer expired (21s), forcing hangup");
             intercom_ui_handle_hangup();
 
             // 额外保护：500ms后再次检查并强制返回首页
@@ -338,7 +338,7 @@ void ui_SquarelineDemoCall_screen_init(void)
 
     // 创建倒计时标签 (右上角，避开网络信号图标)
     call_timer_label = lv_label_create(ui_SquarelineDemoCall);
-    lv_label_set_text(call_timer_label, "60");
+    lv_label_set_text(call_timer_label, "21");
     lv_obj_set_style_text_color(call_timer_label, lv_color_hex(0x404040), LV_PART_MAIN | LV_STATE_DEFAULT);  // 深灰色（水墨风格）
     lv_obj_set_style_text_font(call_timer_label, &ui_demo_font_Number, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_align(call_timer_label, LV_ALIGN_TOP_LEFT, 80, 5);  // 左上角往右移
@@ -438,7 +438,7 @@ void ui_call_show_in_call_layout(void)
     // }
 
     // 启动倒计时
-    call_remaining_seconds = 60;
+    call_remaining_seconds = 21;
     if (call_timer_label) {
         char buf[16];
         snprintf(buf, sizeof(buf), "%d", call_remaining_seconds);
