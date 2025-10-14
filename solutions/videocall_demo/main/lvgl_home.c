@@ -436,8 +436,10 @@ static void ensure_diag_screen_created(void)
     }
     lv_label_set_long_mode(s_diag_label, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_color(s_diag_label, lv_color_white(), 0);
-    lv_obj_set_width(s_diag_label, s_hres - 40);
-    lv_obj_align(s_diag_label, LV_ALIGN_TOP_LEFT, 20, 20);
+    lv_obj_set_style_text_font(s_diag_label, &lv_font_montserrat_20, 0);  // 增大字体到20pt
+    lv_obj_set_style_text_align(s_diag_label, LV_TEXT_ALIGN_CENTER, 0);  // 文本内容居中对齐
+    lv_obj_set_width(s_diag_label, s_hres - 80);  // 减小宽度以适应居中布局
+    lv_obj_align(s_diag_label, LV_ALIGN_CENTER, 0, 0);  // 控件居中对齐
 }
 
 static void update_diag_content(void)
