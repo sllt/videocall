@@ -154,7 +154,11 @@ static void intercom_ui_dispatch(void *arg)
                 lv_label_set_text(ui_SquarelineDemoCall_Small_label_Elena, msg->name);
             }
             if (ui_SquarelineDemoCall_Small_label_Incoming) {
-                lv_label_set_text(ui_SquarelineDemoCall_Small_label_Incoming, "接听 / 挂断");
+                // 检查当前是否显示"接听中..."，如果是则保留，不覆盖
+                const char *current_text = lv_label_get_text(ui_SquarelineDemoCall_Small_label_Incoming);
+                if (current_text == NULL || strcmp(current_text, "接听中...") != 0) {
+                    lv_label_set_text(ui_SquarelineDemoCall_Small_label_Incoming, "接听 / 挂断");
+                }
             }
             ui_set_video_display_active(false);
             break;
@@ -308,8 +312,21 @@ void intercom_ui_set_video_active(bool active)
     intercom_ui_post_event(UI_EVENT_VIDEO_ACTIVE, NULL, active);
 }
 
+static void update_answering_text_async_cb(void *arg)
+{
+    (void)arg;
+    // 更新UI文字为"接听中..."
+    if (ui_SquarelineDemoCall_Small_label_Incoming) {
+        lv_label_set_text(ui_SquarelineDemoCall_Small_label_Incoming, "接听中...");
+    }
+}
+
 void intercom_ui_handle_answer(void)
 {
+    // 先更新UI显示"接听中..."
+    lv_async_call(update_answering_text_async_cb, NULL);
+
+    // 然后调用接听回调
     if (s_ui.callbacks.answer) {
         s_ui.callbacks.answer(s_ui.ctx);
     }

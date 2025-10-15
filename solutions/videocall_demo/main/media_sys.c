@@ -30,6 +30,7 @@
 #include "esp_capture.h"
 #include "esp_capture_sink.h"
 #include "esp_capture_advance.h"
+#include "esp_capture_audio_aec_src.h"
 #include "esp_gmf_alc.h"
 #include "esp_gmf_ns.h"
 #include "esp_codec_dev.h"
@@ -144,7 +145,7 @@ static esp_capture_video_src_if_t *create_video_source(void)
 static esp_capture_err_t custom_audio_pipe_event_cb(esp_capture_event_t event, void *ctx)
 {
     if (event == ESP_CAPTURE_EVENT_AUDIO_PIPELINE_BUILT) {
-        ESP_LOGI(TAG, "Audio pipeline built (AEC with NS enabled)");
+        ESP_LOGI(TAG, "Audio pipeline built with AEC and NS enabled (ESP32-P4)");
         ESP_LOGW(TAG, "!!! DEBUG: Audio pipeline sample rate check needed here !!!");
     }
     return ESP_CAPTURE_ERR_OK;
@@ -158,12 +159,14 @@ static int build_capture_system(void)
     capture_sys.vid_src = NULL;
     ESP_LOGI(TAG, "Video capture disabled, audio only mode");
 
-    // 临时禁用AEC，使用普通音频源测试OPUS 16kHz
-    ESP_LOGW(TAG, "Using simple dev source for OPUS 16kHz testing");
-    esp_capture_audio_dev_src_cfg_t codec_cfg = {
+    // 启用AEC（回声抑制）for ESP32-P4
+    // P4不需要设置channel参数，由AEC源自动处理
+    ESP_LOGI(TAG, "Using AEC audio source for echo cancellation (ESP32-P4)");
+    esp_capture_audio_aec_src_cfg_t codec_cfg = {
         .record_handle = get_record_handle(),
+        // ESP32-P4不需要设置channel和channel_mask，留空即可
     };
-    capture_sys.aud_src = esp_capture_new_audio_dev_src(&codec_cfg);
+    capture_sys.aud_src = esp_capture_new_audio_aec_src(&codec_cfg);
     RET_ON_NULL(capture_sys.aud_src, -1);
 
     // Create capture system (audio only)
@@ -254,6 +257,17 @@ static int build_player_system(void)
         ESP_LOGE(TAG, "Fail to create player");
         return -1;
     }
+
+    // 为AEC配置固定2声道输出（ESP32-P4）
+    // AEC需要右声道作为参考信号，av_render会自动将1声道数据复制到左右声道
+    av_render_audio_frame_info_t aud_info = {
+        .sample_rate = 16000,
+        .channel = 2,           // 2声道输出，提供AEC参考信号
+        .bits_per_sample = 16,
+    };
+    av_render_set_fixed_frame_info(player_sys.player, &aud_info);
+    ESP_LOGI(TAG, "Set 2-channel output for AEC (auto mono-to-stereo conversion)");
+
     audio_settings_load();
     return 0;
 }
@@ -430,8 +444,20 @@ int stop_music(void)
 {
     if (music_playing) {
         music_stopping = true;
-        while (music_stopping) {
+
+        // 添加超时机制，最多等待5秒，避免看门狗复位
+        int timeout_count = 0;
+        const int max_timeout = 250;  // 5秒 (250 * 20ms)
+
+        while (music_stopping && timeout_count < max_timeout) {
             media_lib_thread_sleep(20);
+            timeout_count++;
+        }
+
+        if (music_stopping) {
+            ESP_LOGE(TAG, "Music stop timeout after 5 seconds, force reset flags");
+            music_stopping = false;
+            music_playing = false;
         }
     }
     return 0;

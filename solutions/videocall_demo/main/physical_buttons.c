@@ -121,16 +121,23 @@ static void play_alarm_sound(void)
     const int size = alarm_sound_end - alarm_sound_start;
     if (size <= 0) {
         ESP_LOGW(TAG, "Alarm sound asset invalid");
+        s_alarm_playing_until = 0;  // 清除标记
         return;
     }
     if (!sound_control_is_enabled()) {
         ESP_LOGI(TAG, "Sound disabled, skip alarm");
+        s_alarm_playing_until = 0;  // 清除标记
         return;
     }
 
     ESP_LOGI(TAG, "Playing alarm sound (15s)");
-    play_music(alarm_sound_start, size, 15000);  // 循环播放15秒
-    s_alarm_playing_until = now + pdMS_TO_TICKS(15000);  // 记录播放结束时间
+    int ret = play_music(alarm_sound_start, size, 15000);  // 循环播放15秒
+    if (ret == 0) {
+        s_alarm_playing_until = now + pdMS_TO_TICKS(15000);  // 只有播放成功才记录
+    } else {
+        ESP_LOGE(TAG, "Failed to play alarm sound");
+        s_alarm_playing_until = 0;
+    }
 }
 
 static void pairing_start(TickType_t now)
@@ -259,7 +266,13 @@ static void button_task(void *arg)
                         // RF信号触发（D0/D1/D2/D3）
                         if (i == INDEX_RF_D0) {
                             // D0是红外报警器，无论是否在配对模式都只触发告警，不参与配对
+                            // 告警期间取消配对模式，避免误触发"子设备已添加"
+                            if (s_pairing_active) {
+                                pairing_cancel("alarm triggered (D0)");
+                            }
                             play_alarm_sound();
+                            // 立即让出CPU，让播放线程有机会运行
+                            vTaskDelay(pdMS_TO_TICKS(10));
                             iot_client_report_alarm(IOT_ALARM_SENSOR_INFRARED);
                             ESP_LOGI(TAG, "RF315 D0 (infrared) alarm triggered");
                         } else if (i == INDEX_RF_D1) {
@@ -272,13 +285,12 @@ static void button_task(void *arg)
                             iot_client_report_alarm(IOT_ALARM_SENSOR_EMERGENCY);
                         } else if (i == INDEX_RF_D2) {
                             // D2可以配对，也可以触发燃气告警
+                            // 告警期间取消配对模式，避免误触发"子设备已添加"
+                            if (s_pairing_active) {
+                                pairing_cancel("alarm triggered (D2)");
+                            }
                             // 无论是否在配对模式，都要立即播放告警音
                             play_alarm_sound();
-                            if (s_pairing_active) {
-                                s_rf_signal_received = true;
-                                s_rf_signal_press_tick = now;
-                                ESP_LOGI(TAG, "RF315 D2 signal received (pairing), waiting for release...");
-                            }
                             iot_client_report_alarm(IOT_ALARM_SENSOR_GAS);
                         } else if (i == INDEX_RF_D3) {
                             // D3只用于配对，不触发告警
@@ -295,7 +307,9 @@ static void button_task(void *arg)
                         long_triggered[i] = false;
 
                         // 如果是RF通道（D1/D2/D3，不包括D0红外）在配对模式下松开，且之前收到过信号
-                        if (s_pairing_active && s_rf_signal_received && i > INDEX_RF_D0 && s_rf_signal_press_tick != 0) {
+                        if (s_pairing_active && s_rf_signal_received &&
+                            i >= INDEX_RF_D3 && i < INDEX_RF_D0 &&
+                            s_rf_signal_press_tick != 0) {
                             // 计算RF信号持续时间
                             uint32_t duration_ms = (uint32_t)((now - s_rf_signal_press_tick) * portTICK_PERIOD_MS);
 

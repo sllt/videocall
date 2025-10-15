@@ -160,6 +160,12 @@ static void answer_button_event_handler(lv_event_t * e)
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_CLICKED) {
         ESP_LOGI(TAG, "Call button pressed: ANSWER");
+
+        // 更新UI文字为"接听中..."
+        if (ui_SquarelineDemoCall_Small_label_Incoming) {
+            lv_label_set_text(ui_SquarelineDemoCall_Small_label_Incoming, "接听中...");
+        }
+
         intercom_ui_handle_answer();
     }
 }
@@ -194,13 +200,9 @@ void ui_SquarelineDemoCall_screen_init(void)
     lv_obj_remove_style_all(ui_SquarelineDemoCall);
     lv_obj_clear_flag(ui_SquarelineDemoCall, LV_OBJ_FLAG_SCROLLABLE);
 
-    // 创建水墨风格渐变背景
+    // 使用纯色背景，避免渐变造成上下不均匀
     lv_obj_set_style_bg_opa(ui_SquarelineDemoCall, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_color(ui_SquarelineDemoCall, lv_color_hex(0xE8E8E8), LV_PART_MAIN | LV_STATE_DEFAULT);  // 浅灰色
-    lv_obj_set_style_bg_grad_color(ui_SquarelineDemoCall, lv_color_hex(0xF5F5F5), LV_PART_MAIN | LV_STATE_DEFAULT);  // 近白色
-    lv_obj_set_style_bg_grad_dir(ui_SquarelineDemoCall, LV_GRAD_DIR_VER, LV_PART_MAIN | LV_STATE_DEFAULT);  // 垂直渐变
-    lv_obj_set_style_bg_main_stop(ui_SquarelineDemoCall, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_grad_stop(ui_SquarelineDemoCall, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_color(ui_SquarelineDemoCall, lv_color_hex(0xF0F0F0), LV_PART_MAIN | LV_STATE_DEFAULT);  // 浅灰色
 
     ui_SquarelineDemoCall_Small_label_Elena = ui_Label_Small_Label_create(ui_SquarelineDemoCall);
     lv_obj_set_x(ui_SquarelineDemoCall_Small_label_Elena, 0);
